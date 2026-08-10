@@ -13,7 +13,7 @@ dos repos de marca de propósito — o auditor precisa ver a conta inteira, não
 |---|---|
 | `audit_repos.py` | Invariantes da conta GitHub (4: alertas ligados · default branch = branch de produção declarada · `.gitignore` cobre segredo onde há função serverless · endereço canônico do HTML confere com a resposta real do host) |
 | `check_exposure.py` | Cruza o repo com o que está no ar e acusa material interno exposto |
-| `tests/` | Suíte do `audit_repos.py` (`python -m unittest discover -s tests`) |
+| `tests/` | Suíte dos dois (`python -m unittest discover -s tests`) |
 
 ## Uso
 
@@ -81,6 +81,34 @@ python audit_repos.py --recorte nl-central   # esperado: VIOLACAO alertas, exit 
 
 python audit_repos.py                        # esperado: verde, exit 0
 ```
+
+### check_exposure.py — negativo por servidor local
+
+O defeito real que o script existe para pegar é **deploy de pasta inteira, sem lista
+branca**. Dá para reproduzir esse defeito sem publicar nada: sirva o repo inteiro e
+aponte o check para ele.
+
+```bash
+cd projetos/nordleads-site && python -m http.server 8765 --bind 127.0.0.1 &
+python tools/nl-audit/check_exposure.py http://127.0.0.1:8765 projetos/nordleads-site --all
+# esperado: 30 EXPOSTO (CLAUDE.md, .gitignore, .github/workflows, _orquestra/…), exit 1
+#           + "acessíveis e esperados: 49"
+python tools/nl-audit/check_exposure.py https://nordleads.org projetos/nordleads-site --all
+# esperado: exit 0, "acessíveis e esperados: 41" — o mesmo site, com lista branca
+```
+
+Rodado em 10/08/2026: negativo 30/exit 1, positivo 0/exit 0. Se os dois saírem iguais,
+o detector está quebrado.
+
+**Duas correções nascidas desse negativo (10/08/2026):**
+
+1. `--all` chamava de exposição **todo** arquivo acessível e saía 1 — em nordleads-site e
+   brumesthetics-site acusou 41 e 70 arquivos que são o site (HTML, CSS, `.webp`,
+   `sitemap.xml`). Gate assim reprova deploy saudável e ensina a ignorar o vermelho.
+   Agora exposição = acessível **E** interno; o resto é contagem informativa.
+2. `.env` na raiz **não era testado**: `splitext(".env")` devolve extensão vazia e o nome
+   não estava em `SUSPEITOS_NOME`, então `.env`, `.env.local` e `.env.production`
+   escapavam do filtro. Justo o arquivo que mais importa. Coberto em `tests/test_exposure.py`.
 
 Se algum dia o negativo e o positivo saírem iguais, o auditor está quebrado — conserte antes
 de confiar no verde.

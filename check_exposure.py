@@ -14,7 +14,7 @@ Uso:
 
 Sai com código 1 se achar exposição, para poder virar gate de CI.
 
-Duas armadilhas que este script evita de propósito, porque já produziram
+Três armadilhas que este script evita de propósito, porque já produziram
 diagnóstico errado antes:
 
 1. STATUS NÃO PROVA NADA. Um site com catch-all responde 200 e devolve a home
@@ -22,6 +22,12 @@ diagnóstico errado antes:
    de um caminho garantidamente inexistente; se for igual, não é exposição.
 2. DIRETÓRIO SEM INDEX dá 404 mesmo com os arquivos dentro acessíveis. Por isso
    se testa ARQUIVO, nunca pasta.
+3. ACESSÍVEL NÃO É EXPOSTO. `index.html`, CSS, imagem e `sitemap.xml` respondem
+   200 porque é o trabalho deles. Até 10/08/2026 o modo `--all` chamava isso de
+   exposição e saía 1: rodado em nordleads-site e brumesthetics-site, acusou 41 e
+   70 arquivos, todos públicos por design — um gate assim reprova todo deploy
+   saudável e ensina a ignorar o vermelho. Agora só conta como exposição o que
+   passa em `suspeito()`; o resto sai como contagem informativa.
 """
 import subprocess, sys, urllib.request, urllib.error, hashlib, os, random
 
@@ -57,9 +63,30 @@ def suspeito(caminho):
     partes = caminho.split("/")
     if partes[0] in SUSPEITOS_DIR:
         return True
-    if os.path.basename(caminho) in SUSPEITOS_NOME:
+    nome = os.path.basename(caminho)
+    if nome in SUSPEITOS_NOME:
+        return True
+    # `.env`, `.env.local`, `.env.production`: nome que começa com ponto-env não
+    # tem extensão útil pro splitext (`.env` -> ext vazia, `.env.local` -> `.local`),
+    # e por isso escapava do filtro até 10/08/2026 — bem o arquivo que mais importa.
+    if nome.lower().startswith(".env"):
         return True
     return os.path.splitext(caminho)[1].lower() in SUSPEITOS_EXT
+
+
+def acessivel(cod, corpo, baselines):
+    """200 com corpo próprio (nem home, nem página de erro do catch-all)."""
+    return cod == 200 and bool(corpo) and hashlib.md5(corpo).hexdigest() not in baselines
+
+
+def classificar(acessiveis):
+    """[(caminho, bytes)] acessíveis -> (expostos, publicos). Função pura.
+
+    Exposto = acessível E interno (`suspeito`). Acessível e não suspeito é o
+    site fazendo o trabalho dele, não achado."""
+    expostos = [(f, n) for f, n in acessiveis if suspeito(f)]
+    publicos = [(f, n) for f, n in acessiveis if not suspeito(f)]
+    return expostos, publicos
 
 
 def main():
@@ -83,14 +110,19 @@ def main():
     print("versionados: %d | testando: %d%s\n" %
           (len(arquivos), len(alvo), "" if todos else " (suspeitos; use --all para tudo)"))
 
-    expostos = []
+    acessiveis = []
     for f in alvo:
         cod, corpo = buscar("%s/%s" % (base, f))
-        if cod == 200 and corpo and hashlib.md5(corpo).hexdigest() not in baselines:
-            expostos.append((f, len(corpo)))
-            print("  EXPOSTO  %-55s %d bytes" % (f, len(corpo)))
+        if acessivel(cod, corpo, baselines):
+            acessiveis.append((f, len(corpo)))
+
+    expostos, publicos = classificar(acessiveis)
+    for f, n in expostos:
+        print("  EXPOSTO  %-55s %d bytes" % (f, n))
 
     print()
+    if publicos:
+        print("acessíveis e esperados (público por design): %d" % len(publicos))
     if expostos:
         print("RESULTADO: %d arquivo(s) interno(s) acessíveis publicamente." % len(expostos))
         print("Corrija a lista branca em scripts/build-site.sh e republique.")
