@@ -13,13 +13,20 @@ from audit_repos import Declaracao, Observado, avaliar, render, codigo_saida
 GITIGNORE_OK = "node_modules/\n.env\n.env.*\n!.env.example\n"
 
 
-def obs(alertas=True, branch="main", gitignore=GITIGNORE_OK):
-    """Estado observado de um repo. Cada campo vira None quando a coleta falhou."""
-    return Observado(alertas=alertas, branch_default=branch, gitignore=gitignore)
+def obs(alertas=True, branch="main", gitignore=GITIGNORE_OK,
+        canonical=None, status_ar=None):
+    """Estado observado de um repo. Cada campo vira None quando a coleta falhou.
+
+    `canonical`: URL declarada no HTML, `""` quando o HTML foi lido e nao declara
+    endereco nenhum, None quando nao deu para ler. `status_ar`: status HTTP do
+    host como string, None quando o host nao respondeu (DNS, timeout, recusa).
+    """
+    return Observado(alertas=alertas, branch_default=branch, gitignore=gitignore,
+                     canonical=canonical, status_ar=status_ar)
 
 
-def dec(branch="main", serverless=True):
-    return Declaracao(branch_producao=branch, serverless=serverless)
+def dec(branch="main", serverless=True, site=False):
+    return Declaracao(branch_producao=branch, serverless=serverless, site=site)
 
 
 def motivos(rel, invariante=None):
@@ -248,6 +255,108 @@ class ExcecaoEPorInvariante(unittest.TestCase):
                          ["branch", "gitignore"])
 
 
+class EnderecoNoAr(unittest.TestCase):
+    """Invariante 4 (nordleads-site#6): "existe no git" nao é "está publicado".
+
+    Só é cobrada de repo declarado `site=True`. O endereço canônico sai do HTML
+    (observado, não presumido) e é conferido contra a resposta real do host.
+    """
+
+    def test_site_com_canonical_respondendo_200_nao_e_violacao(self):
+        r = avaliar(
+            repos_da_conta={"nordleads-site": "consolidacao"},
+            observado={"nordleads-site": obs(branch="consolidacao",
+                                             canonical="https://nordleads.org/",
+                                             status_ar="200")},
+            recorte=["nordleads-site"],
+            declarado={"nordleads-site": dec(branch="consolidacao", site=True)},
+            excecoes={},
+        )
+        self.assertEqual(r.violacoes, [])
+
+    def test_canonical_apontando_para_host_morto_e_violacao_com_status_e_url(self):
+        """O defeito que passou despercebido até a auditoria manual: o repo existe,
+        o HTML declara um endereço, e o endereço não é site nenhum."""
+        r = avaliar(
+            repos_da_conta={"kurata-site": "main"},
+            observado={"kurata-site": obs(canonical="https://kurata.netlify.app/",
+                                          status_ar="404")},
+            recorte=["kurata-site"],
+            declarado={"kurata-site": dec(site=True)},
+            excecoes={},
+        )
+        self.assertEqual([v.invariante for v in r.violacoes], ["ar"])
+        self.assertIn("404", r.violacoes[0].motivo)
+        self.assertIn("https://kurata.netlify.app/", r.violacoes[0].motivo)
+
+    def test_repo_que_nao_e_site_nao_e_cobrado(self):
+        """`atlas-os` roda só local: cobrar endereço no ar dele seria falso positivo."""
+        r = avaliar({"atlas-os": "main"}, {"atlas-os": obs()}, ["atlas-os"],
+                    {"atlas-os": dec(site=False)}, {})
+        self.assertEqual([v.invariante for v in r.violacoes], [])
+
+    def test_site_sem_canonical_no_html_aparece_nomeado(self):
+        """Repo de site sem projeto de hospedagem: não há endereço declarado para
+        conferir, e isso é violação explícita, não silêncio."""
+        r = avaliar({"kurata-site": "main"}, {"kurata-site": obs(canonical="")},
+                    ["kurata-site"], {"kurata-site": dec(site=True)}, {})
+        self.assertEqual([v.invariante for v in r.violacoes], ["ar"])
+        self.assertIn("sem endereco canonico", r.violacoes[0].motivo)
+
+    def test_401_intencional_declarado_como_excecao_nao_vira_alarme(self):
+        r = avaliar(
+            repos_da_conta={"nordvask-site": "master"},
+            observado={"nordvask-site": obs(branch="master", gitignore=None,
+                                            canonical="https://nordvaskiceland.netlify.app/",
+                                            status_ar="401")},
+            recorte=["nordvask-site"],
+            declarado={"nordvask-site": dec(branch="master", serverless=False, site=True)},
+            excecoes={("nordvask-site", "ar"): "401 e protecao de acesso posta pelo dono"},
+        )
+        self.assertEqual(r.violacoes, [])
+        self.assertEqual([(d.invariante, d.motivo) for d in r.dispensados],
+                         [("ar", "401 e protecao de acesso posta pelo dono")])
+
+    def test_host_que_nao_respondeu_e_violacao_e_excecao_nao_cobre(self):
+        """"Não sei" nunca conta como "está ok": DNS que não resolve, timeout ou
+        conexão recusada é violação com motivo próprio, mesmo com exceção escrita."""
+        r = avaliar({"a": "main"},
+                    {"a": obs(canonical="https://kurata.is/", status_ar=None)},
+                    ["a"], {"a": dec(site=True)},
+                    {("a", "ar"): "protecao de acesso intencional"})
+        self.assertEqual(r.dispensados, [])
+        self.assertEqual([v.invariante for v in r.violacoes], ["ar"])
+        self.assertIn("nao respondeu", r.violacoes[0].motivo)
+
+    def test_canonical_nao_observado_vira_violacao(self):
+        """O gh não devolveu o HTML: desconhecido grita, não passa em branco."""
+        r = avaliar({"a": "main"}, {"a": obs(canonical=None)}, ["a"],
+                    {"a": dec(site=True)}, {})
+        self.assertEqual([v.invariante for v in r.violacoes], ["ar"])
+        self.assertIn("nao observad", r.violacoes[0].motivo)
+
+    def test_site_parado_sem_canonical_pode_ser_dispensado_com_motivo(self):
+        """Decisão 8 do grill: parado sem previsão de deploy não é acidente."""
+        r = avaliar({"kurata-site": "main"}, {"kurata-site": obs(canonical="")},
+                    ["kurata-site"], {"kurata-site": dec(site=True)},
+                    {("kurata-site", "ar"): "parado sem previsao de deploy (decisao 8)"})
+        self.assertEqual(r.violacoes, [])
+        self.assertEqual([d.repo for d in r.dispensados], ["kurata-site"])
+
+    def test_motivo_separa_host_morto_de_host_que_nao_respondeu(self):
+        r = avaliar({"a": "main", "b": "main"},
+                    {"a": obs(canonical="https://x.netlify.app/", status_ar="404"),
+                     "b": obs(canonical="https://y.is/", status_ar=None)},
+                    ["a", "b"], {"a": dec(site=True), "b": dec(site=True)}, {})
+        self.assertNotEqual(motivos(r, "ar")[0], motivos(r, "ar")[1])
+
+    def test_ar_nao_engole_as_outras_invariantes_do_mesmo_repo(self):
+        r = avaliar({"a": "main"},
+                    {"a": obs(alertas=False, canonical="https://x.is/", status_ar="404")},
+                    ["a"], {"a": dec(site=True, serverless=False)}, {})
+        self.assertEqual(sorted(v.invariante for v in r.violacoes), ["alertas", "ar"])
+
+
 class ContratoDeSaida(unittest.TestCase):
     """Mesmo contrato do check_exposure.py: legível por humano, exit != 0 em violação."""
 
@@ -255,11 +364,13 @@ class ContratoDeSaida(unittest.TestCase):
         return avaliar(
             repos_da_conta={"nordleads-site": "consolidacao", "kurata-site": "main",
                             "ai-job-search": "vitor/perfil-setup"},
-            observado={"nordleads-site": obs(branch="consolidacao"),
+            observado={"nordleads-site": obs(branch="consolidacao",
+                                             canonical="https://nordleads.org/",
+                                             status_ar="200"),
                        "kurata-site": obs(alertas=False),
                        "ai-job-search": obs(alertas=False)},
             recorte=["nordleads-site", "kurata-site"],
-            declarado={"nordleads-site": dec(branch="consolidacao"),
+            declarado={"nordleads-site": dec(branch="consolidacao", site=True),
                        "kurata-site": dec()},
             excecoes={},
         )
@@ -272,11 +383,15 @@ class ContratoDeSaida(unittest.TestCase):
         self.assertIn("kurata-site", texto)
         self.assertIn("RESULTADO:", texto)
 
-    def test_saida_mostra_as_tres_invariantes_por_repo(self):
+    def test_saida_mostra_as_quatro_invariantes_por_repo(self):
         texto = render(self.cenario())
         self.assertIn("consolidacao", texto)  # branch observada, repo a repo
-        for cabecalho in ("alertas", "branch", "gitignore"):
+        for cabecalho in ("alertas", "branch", "gitignore", "canonical"):
             self.assertIn(cabecalho, texto)
+
+    def test_saida_mostra_o_estado_do_ar_do_repo_de_site(self):
+        texto = render(self.cenario())
+        self.assertIn("200", texto)
 
     def test_repo_fora_do_recorte_nao_vira_violacao(self):
         self.assertEqual([v.repo for v in self.cenario().violacoes], ["kurata-site"])

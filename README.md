@@ -11,7 +11,7 @@ dos repos de marca de propósito — o auditor precisa ver a conta inteira, não
 
 | Arquivo | O que faz |
 |---|---|
-| `audit_repos.py` | Invariantes da conta GitHub (3: alertas ligados · default branch = branch de produção declarada · `.gitignore` cobre segredo onde há função serverless) |
+| `audit_repos.py` | Invariantes da conta GitHub (4: alertas ligados · default branch = branch de produção declarada · `.gitignore` cobre segredo onde há função serverless · endereço canônico do HTML confere com a resposta real do host) |
 | `check_exposure.py` | Cruza o repo com o que está no ar e acusa material interno exposto |
 | `tests/` | Suíte do `audit_repos.py` (`python -m unittest discover -s tests`) |
 
@@ -30,6 +30,15 @@ dizendo isso, em vez de fingir que auditou.
 - `0` — todos os repos do recorte no estado desejado
 - `1` — pelo menos uma violação (cada uma impressa com repo e motivo)
 - `2` — não deu para observar (`gh` fora do ar ou sem auth)
+
+## A invariante do ar (4ª)
+
+`"existe no git"` não é `"está publicado"`. Só é cobrada em repo com `site=True` no
+`DECLARADO`: o endereço canônico sai do HTML do próprio repo (fonte: `gh api contents`) e é
+conferido contra a resposta real do host. Verde é **200**. Host que não responde (DNS que não
+resolve, timeout, conexão recusada) é violação com motivo próprio — nunca verde. Repo de site
+sem canonical nenhum aparece nomeado, e é dispensável com motivo escrito: foi o que sobrou
+nos dois repos parados sem previsão de deploy.
 
 ## As três regras que este auditor segue
 
@@ -64,6 +73,11 @@ python audit_repos.py --recorte nl-central   # esperado: VIOLACAO alertas, exit 
 
 # 3. gitignore — apontar para um repo serverless sem cobertura de `.env.*`
 #    (em 10/08 eram financas-painel e automacao-dm; os dois foram consertados)
+
+# 4. ar — em DECLARADO, marcar site=True num repo parado e tirar a exceção dele;
+#    esperado: VIOLACAO ar  canonical https://... responde 404, nao 200
+#    Foi assim que a invariante nasceu vermelha em 10/08: kurata-site e
+#    chosenbynathalia-site declaravam no HTML um endereço que devolvia 404.
 
 python audit_repos.py                        # esperado: verde, exit 0
 ```

@@ -15,12 +15,14 @@ import json
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from collections import namedtuple
 
 OWNER = "vgrosetti-maker"
 
-Declaracao = namedtuple("Declaracao", "branch_producao serverless")
-Observado = namedtuple("Observado", "alertas branch_default gitignore")
+Declaracao = namedtuple("Declaracao", "branch_producao serverless site")
+Observado = namedtuple("Observado", "alertas branch_default gitignore canonical status_ar")
 
 # O recorte da rodada de reducao de risco (grill de 10/08/2026, decisao 2 do bastao).
 # Repo da conta que nao esta aqui aparece no relatorio marcado "fora do recorte" e
@@ -29,17 +31,21 @@ Observado = namedtuple("Observado", "alertas branch_default gitignore")
 # `branch_producao` e DADO DECLARADO, nao `main` presumido: dois repos usam `master`.
 # `serverless` diz se o repo tem funcao rodando com credencial (netlify/functions),
 # que e o que torna a cobertura de segredo no .gitignore obrigatoria.
+# `site` diz se o repo deve ter endereco vivo no ar. E o campo que separa "existe no
+# git" de "esta publicado": so em repo de site o endereco canonico do HTML e cobrado
+# contra a resposta real do host. `atlas-os` roda so local e os backends nao tem front
+# na raiz; `brum-fichas-app` publica 404 desde 09/08 e tem ticket proprio (decisao 9).
 DECLARADO = {
-    "nordleads-site":        Declaracao("consolidacao", serverless=True),
-    "brumesthetics-site":    Declaracao("main",         serverless=False),
-    "nordvask-site":         Declaracao("master",       serverless=False),
-    "atlas-os":              Declaracao("main",         serverless=True),
-    "motor-conversao":       Declaracao("main",         serverless=True),
-    "financas-painel":       Declaracao("master",       serverless=True),
-    "automacao-dm":          Declaracao("main",         serverless=True),
-    "brum-fichas-app":       Declaracao("main",         serverless=True),
-    "chosenbynathalia-site": Declaracao("main",         serverless=False),
-    "kurata-site":           Declaracao("main",         serverless=False),
+    "nordleads-site":        Declaracao("consolidacao", serverless=True,  site=True),
+    "brumesthetics-site":    Declaracao("main",         serverless=False, site=True),
+    "nordvask-site":         Declaracao("master",       serverless=False, site=True),
+    "atlas-os":              Declaracao("main",         serverless=True,  site=False),
+    "motor-conversao":       Declaracao("main",         serverless=True,  site=False),
+    "financas-painel":       Declaracao("master",       serverless=True,  site=False),
+    "automacao-dm":          Declaracao("main",         serverless=True,  site=False),
+    "brum-fichas-app":       Declaracao("main",         serverless=True,  site=False),
+    "chosenbynathalia-site": Declaracao("main",         serverless=False, site=True),
+    "kurata-site":           Declaracao("main",         serverless=False, site=True),
 }
 
 RECORTE = list(DECLARADO)
@@ -47,7 +53,13 @@ RECORTE = list(DECLARADO)
 # Excecao mora AQUI, em dado, com motivo escrito - nunca como condicional escondida
 # no codigo. A chave e (repo, invariante): excecao dispensa UM estado aceito, nao
 # abre o repo inteiro. Toda excecao aplicada sai impressa no relatorio.
-EXCECOES = {}
+EXCECOES = {
+    ("nordvask-site", "ar"): "401 e protecao de acesso posta pelo dono, nao acidente",
+    ("kurata-site", "ar"): "parado sem previsao de deploy (decisao 8); canonical removido"
+                           " em 6cf5bd6 ate haver host - declarar de volta ao publicar",
+    ("chosenbynathalia-site", "ar"): "parado sem previsao de deploy (decisao 8); canonical"
+                                     " removido em fd817ba ate haver host",
+}
 
 # Cada tupla e um requisito; os itens dela sao grafias aceitas do mesmo requisito.
 # `.env` sozinho nao cobre `.env.local` nem `.env.production`, que sao justamente os
@@ -56,10 +68,11 @@ PADROES_SEGREDO = ((".env", "*.env", "**/.env"), (".env.*", "*.env.*", "**/.env.
 
 Violacao = namedtuple("Violacao", "repo invariante motivo")
 Dispensa = namedtuple("Dispensa", "repo invariante motivo")
-Linha = namedtuple("Linha", "repo no_recorte alertas branch gitignore")
+Linha = namedtuple("Linha", "repo no_recorte alertas branch gitignore canonical")
 Relatorio = namedtuple("Relatorio", "violacoes dispensados linhas")
 
-DESCONHECIDO = Observado(alertas=None, branch_default=None, gitignore=None)
+DESCONHECIDO = Observado(alertas=None, branch_default=None, gitignore=None,
+                         canonical=None, status_ar=None)
 
 
 def falta_cobertura(texto):
@@ -116,13 +129,32 @@ def avaliar(repos_da_conta, observado, recorte, declarado, excecoes):
                   ".gitignore nao cobre segredo: falta %s" % ", ".join(faltando),
                   observou=est.gitignore is not None)
 
+        # "existe no git" nao e "esta publicado": o endereco sai do HTML do proprio
+        # repo (observado, nao presumido) e e conferido contra a resposta do host.
+        if dec.site:
+            if est.canonical is None:
+                julga(nome, "ar", False,
+                      "endereco canonico nao observado (o gh nao devolveu o index.html)",
+                      observou=False)
+            elif not est.canonical:
+                julga(nome, "ar", False,
+                      "repo de site sem endereco canonico declarado no HTML")
+            elif est.status_ar is None:
+                julga(nome, "ar", False,
+                      "canonical %s: host nao respondeu (DNS, timeout ou recusa)"
+                      % est.canonical, observou=False)
+            else:
+                julga(nome, "ar", est.status_ar == "200",
+                      "canonical %s responde %s, nao 200"
+                      % (est.canonical, est.status_ar))
+
     linhas = []
     for nome in sorted(repos_da_conta):
         no_recorte = nome in recorte
         est = observado.get(nome, DESCONHECIDO)
         dec = declarado.get(nome)
         if not no_recorte:
-            linhas.append(Linha(nome, False, "nao observado", "-", "-"))
+            linhas.append(Linha(nome, False, "nao observado", "-", "-", "-"))
             continue
         alertas = {True: "alertas ON", False: "alertas OFF"}.get(est.alertas, "nao observado")
         if dec is None:
@@ -142,7 +174,18 @@ def avaliar(repos_da_conta, observado, recorte, declarado, excecoes):
         else:
             faltando = falta_cobertura(est.gitignore)
             gitignore = "ok" if not faltando else "falta %s" % ", ".join(faltando)
-        linhas.append(Linha(nome, True, alertas, branch, gitignore))
+        if dec is None:
+            canonical = "?"
+        elif not dec.site:
+            canonical = "n/a (nao e site)"
+        elif est.canonical is None:
+            canonical = "nao observado"
+        elif not est.canonical:
+            canonical = "sem canonical no HTML"
+        else:
+            host = est.canonical.split("//")[-1].strip("/")
+            canonical = "%s %s" % (est.status_ar or "sem resposta", host)
+        linhas.append(Linha(nome, True, alertas, branch, gitignore, canonical))
 
     return Relatorio(violacoes=violacoes, dispensados=dispensados, linhas=linhas)
 
@@ -150,12 +193,13 @@ def avaliar(repos_da_conta, observado, recorte, declarado, excecoes):
 def render(rel):
     saida = ["repos da conta: %d | no recorte: %d\n"
              % (len(rel.linhas), sum(1 for l in rel.linhas if l.no_recorte)),
-             "%-18s %-24s %-14s %-30s %s"
-             % ("", "repo", "alertas", "branch (default/producao)", "gitignore")]
+             "%-18s %-24s %-14s %-30s %-22s %s"
+             % ("", "repo", "alertas", "branch (default/producao)", "gitignore",
+                "canonical (status/host)")]
     for l in rel.linhas:
         marca = "  [recorte]" if l.no_recorte else "  fora do recorte"
-        saida.append("%-18s %-24s %-14s %-30s %s"
-                     % (marca, l.repo, l.alertas, l.branch, l.gitignore))
+        saida.append("%-18s %-24s %-14s %-30s %-22s %s"
+                     % (marca, l.repo, l.alertas, l.branch, l.gitignore, l.canonical))
 
     if rel.dispensados:
         saida.append("\nExcecoes declaradas (nao viram violacao, mas nao somem):")
@@ -221,13 +265,12 @@ def alertas_ligados(repo, owner=OWNER):
     return {"204": True, "404": False}.get(_status(r.stdout))
 
 
-def gitignore(repo, owner=OWNER):
-    """Texto do .gitignore do default branch. 404 = "" (observado: nao existe).
+def _conteudo(caminho, repo, owner=OWNER):
+    """Texto de um arquivo do default branch. 404 = "" (observado: nao existe).
 
-    Erro de outra natureza vira None, que o avaliar() trata como violacao — nunca
-    como cobertura em dia.
+    Qualquer outro status vira None: falha de coleta grita, nao vira verde.
     """
-    r = _gh(["api", "-i", "repos/%s/%s/contents/.gitignore" % (owner, repo)])
+    r = _gh(["api", "-i", "repos/%s/%s/contents/%s" % (owner, repo, caminho)])
     status = _status(r.stdout)
     if status == "404":
         return ""
@@ -240,11 +283,59 @@ def gitignore(repo, owner=OWNER):
         return None
 
 
-def observar(recorte, conta):
-    return {nome: Observado(alertas=alertas_ligados(nome),
-                            branch_default=conta[nome],
-                            gitignore=gitignore(nome))
-            for nome in recorte if nome in conta}
+def gitignore(repo, owner=OWNER):
+    """Texto do .gitignore do default branch. 404 = "" (observado: nao existe).
+
+    Erro de outra natureza vira None, que o avaliar() trata como violacao — nunca
+    como cobertura em dia.
+    """
+    return _conteudo(".gitignore", repo, owner)
+
+
+CANONICAL = re.compile(r"""<link\b[^>]*\brel=["']?canonical["']?[^>]*>""", re.I)
+HREF = re.compile(r"""\bhref=["']([^"']+)["']""", re.I)
+
+
+def canonical_declarado(repo, owner=OWNER):
+    """Endereco que o proprio HTML do repo diz ser o dele. "" = nenhum declarado."""
+    html = _conteudo("index.html", repo, owner)
+    if html is None:
+        return None
+    tag = CANONICAL.search(html)
+    if not tag:
+        return ""
+    href = HREF.search(tag.group(0))
+    return href.group(1).strip() if href else ""
+
+
+def status_no_ar(url, timeout=15):
+    """Resposta real do host. None = nao respondeu (DNS, timeout, recusa) - e isso
+    e violacao, nao verde: "nao sei" nunca conta como "esta publicado"."""
+    if not url:
+        return None
+    req = urllib.request.Request(url, headers={"User-Agent": "nl-audit-probe"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return str(r.status)
+    except urllib.error.HTTPError as e:   # 401/404/5xx sao resposta, nao falha de coleta
+        return str(e.code)
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+
+
+def observar(recorte, conta, declarado=DECLARADO):
+    obs = {}
+    for nome in recorte:
+        if nome not in conta:
+            continue
+        dec = declarado.get(nome)
+        url = canonical_declarado(nome) if (dec and dec.site) else None
+        obs[nome] = Observado(alertas=alertas_ligados(nome),
+                              branch_default=conta[nome],
+                              gitignore=gitignore(nome),
+                              canonical=url,
+                              status_ar=status_no_ar(url) if url else None)
+    return obs
 
 
 def main(argv=None):
@@ -257,8 +348,11 @@ def main(argv=None):
             return 2
         recorte = [x.strip() for x in argv[alvo].split(",") if x.strip()]
 
-    orfas = sorted({r for r, _ in EXCECOES} - set(recorte))
-    if orfas:  # excecao com typo nunca dispensaria nada, e em silencio
+    # Typo em excecao nunca dispensaria nada, e em silencio. Confere contra o RECORTE
+    # declarado no codigo, nao contra o subconjunto da chamada: `--recorte` filtra a
+    # execucao, nao redefine o que e orfa.
+    orfas = sorted({r for r, _ in EXCECOES} - set(RECORTE))
+    if orfas:
         print("ERRO: excecao declarada para repo fora do recorte: %s" % ", ".join(orfas))
         return 2
 
