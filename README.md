@@ -11,7 +11,7 @@ dos repos de marca de propósito — o auditor precisa ver a conta inteira, não
 
 | Arquivo | O que faz |
 |---|---|
-| `audit_repos.py` | Invariantes da conta GitHub (hoje: alertas de dependência ligados) |
+| `audit_repos.py` | Invariantes da conta GitHub (3: alertas ligados · default branch = branch de produção declarada · `.gitignore` cobre segredo onde há função serverless) |
 | `check_exposure.py` | Cruza o repo com o que está no ar e acusa material interno exposto |
 | `tests/` | Suíte do `audit_repos.py` (`python -m unittest discover -s tests`) |
 
@@ -48,13 +48,25 @@ dizendo isso, em vez de fingir que auditou.
 
 ## Teste negativo — como reproduzir
 
-O de ponta a ponta não precisa mexer em repo nenhum: os repos fora do recorte estão com
-alertas desligados de verdade, então basta apontar o recorte para um deles.
+Cada invariante tem que ter um. Duas das três nem precisam mexer em repo nenhum, porque o
+estado errado existe de verdade em algum lugar da conta.
 
 ```bash
-python audit_repos.py --recorte nl-central   # esperado: VIOLACAO nl-central, exit 1
+# 1. alertas — repo fora do recorte com alertas desligados de verdade
+python audit_repos.py --recorte nl-central   # esperado: VIOLACAO alertas, exit 1
+
+# 2. branch — trocar a declaração (não o repo) e ver o auditor acusar a divergência
+#    em DECLARADO, ponha nordleads-site como "main"; esperado:
+#    VIOLACAO branch  default branch e `consolidacao`, a de producao declarada e `main`
+#    DESFAZER pela substituição inversa. Nunca com `git checkout <arquivo>`: se o
+#    trabalho não estiver commitado, isso apaga a implementação inteira (aconteceu
+#    em 10/08/2026). Commite antes de injetar defeito.
+
+# 3. gitignore — apontar para um repo serverless sem cobertura de `.env.*`
+#    (em 10/08 eram financas-painel e automacao-dm; os dois foram consertados)
+
 python audit_repos.py                        # esperado: verde, exit 0
 ```
 
-Se algum dia os dois saírem iguais, o auditor está quebrado — conserte antes de confiar no
-verde.
+Se algum dia o negativo e o positivo saírem iguais, o auditor está quebrado — conserte antes
+de confiar no verde.
