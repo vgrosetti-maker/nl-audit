@@ -345,3 +345,59 @@ class TestRefRelativoARaizDoPlugin(unittest.TestCase):
         d, sk = self._plugin()
         achados = auditar_skill(os.path.join(sk, "SKILL.md"))
         self.assertEqual([a["tipo"] for a in achados], ["ref-ausente"])
+
+
+class TestContextoDaFrase(unittest.TestCase):
+    """Famílias 6 e 7 de falso positivo, medidas em 15/08/2026 no acervo real:
+
+      - `evals/evals.json` (skill-creator): "Save test cases to ..." — arquivo
+        que a skill GRAVA, impossível existir antes de ela rodar;
+      - `feature/bento-grid--material.md` (design-taste-frontend): apresentado
+        como "(e.g. ...)" do molde `blocks/<category>/<name>--<system>.md`.
+
+    Cada uma com as duas pontas: sem o verbo/sem o "e.g.", o achado volta.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.raiz = self.tmp.name
+        self.addCleanup(self.tmp.cleanup)
+
+    def _tipos(self, corpo):
+        return [a["tipo"] for a in auditar_skill(montar(self.raiz, "s", FM + corpo))]
+
+    def test_destino_de_escrita_nao_e_dependencia(self):
+        self.assertEqual(self._tipos("Save test cases to `evals/evals.json`.\n"), [])
+
+    def test_mesmo_arquivo_lido_ainda_acusa(self):
+        # ponta negativa da família da escrita
+        self.assertEqual(self._tipos("Read the cases from `evals/evals.json`.\n"),
+                         ["ref-ausente"])
+
+    def test_manda_o_ultimo_verbo_antes_da_ref(self):
+        # `references/a.md` é lido (acusa); `out/b.json` é gravado (cala)
+        self.assertEqual(
+            self._tipos("Read `references/a.md` and save the result to `out/b.json`.\n"),
+            ["ref-ausente"])
+
+    def test_uma_leitura_derruba_a_dispensa(self):
+        # gravado numa linha, lido em outra: continua sendo dependência
+        self.assertEqual(
+            self._tipos("Write `evals/evals.json`.\n\nThen load `evals/evals.json`.\n"),
+            ["ref-ausente"])
+
+    def test_exemplo_apos_eg_nao_e_dependencia(self):
+        self.assertEqual(self._tipos(
+            "Blocks live under `blocks/<category>/<name>--<system>.md` "
+            "(e.g. `feature/bento-grid--material.md`).\n"), [])
+
+    def test_mesmo_caminho_sem_eg_acusa(self):
+        # ponta negativa da família do exemplo
+        self.assertEqual(self._tipos(
+            "Blocks live under `feature/bento-grid--material.md`.\n"),
+            ["ref-ausente"])
+
+    def test_eg_nao_dispensa_ref_de_outra_linha(self):
+        self.assertEqual(self._tipos(
+            "Veja, por exemplo, `references/a.md`.\n\nCarregue `references/b.md`.\n"),
+            ["ref-ausente"])

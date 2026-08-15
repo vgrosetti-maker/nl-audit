@@ -135,13 +135,71 @@ def parece_caminho(ref):
 def extrair_refs(texto):
     """Refs candidatas de uma SKILL.md, sem duplicata e em ordem estável."""
     vistos, saida = set(), []
-    for m in RE_REF.finditer(texto):
-        ref = sem_ancora((m.group(1) or m.group(2) or "").strip())
-        if not parece_caminho(ref) or ref in vistos:
+    for ref, _linha in refs_com_contexto(texto):
+        if ref in vistos:
             continue
         vistos.add(ref)
         saida.append(ref)
     return saida
+
+
+def refs_com_contexto(texto):
+    """(ref, trecho da linha ANTES da ref) para cada ocorrência, com repetição.
+
+    O contexto é o que separa `evals/evals.json` em "Save test cases to ..."
+    (arquivo que a skill GRAVA) de um recurso que ela carrega. Sem a frase, o
+    scan só vê um caminho que não existe no disco e chuta quebra.
+    """
+    saida = []
+    for m in RE_REF.finditer(texto):
+        ref = sem_ancora((m.group(1) or m.group(2) or "").strip())
+        if not parece_caminho(ref):
+            continue
+        ini_linha = texto.rfind("\n", 0, m.start()) + 1
+        saida.append((ref, texto[ini_linha:m.start()]))
+    return saida
+
+
+# Verbo que aparece ANTES da ref e diz o que a skill faz com o arquivo. O
+# último verbo do trecho manda: em "Read `a.md` and save to `b.json`", `a.md` é
+# dependência e `b.json` é saída.
+VERBOS_ESCRITA = (
+    "save", "saves", "write", "writes", "writing", "create", "creates",
+    "creating", "generate", "generates", "output", "outputs", "update",
+    "updates", "store", "stores", "append", "appends", "draft", "drafts",
+    "export", "exports", "record", "records", "grava", "grave", "gravar",
+    "escreve", "escreva", "escrever", "salva", "salve", "salvar", "cria",
+    "crie", "criar", "gera", "gere", "gerar", "atualiza", "atualize",
+    "atualizar",
+)
+VERBOS_LEITURA = (
+    "read", "reads", "load", "loads", "open", "opens", "see", "consult",
+    "consults", "check", "checks", "reference", "references", "refer",
+    "follow", "follows", "import", "imports", "review", "reviews", "leia",
+    "ler", "abra", "abrir", "consulte", "consultar", "veja", "ver", "siga",
+    "seguir", "carrega", "carregue", "carregar",
+)
+RE_VERBO = re.compile(
+    r"\b(" + "|".join(VERBOS_ESCRITA + VERBOS_LEITURA) + r")\b", re.I)
+
+# "e.g." / "por exemplo" antes da ref: quem apresenta um caminho COMO exemplo
+# está ensinando um formato, não declarando dependência. Foi o falso positivo
+# de `feature/bento-grid--material.md` no design-taste-frontend, exemplo do
+# molde `blocks/<category>/<name>--<system>.md` escrito na mesma linha.
+RE_EXEMPLO = re.compile(
+    r"(e\.g\.|i\.e\.|for example|such as|ex\.:|ex:|por exemplo|exemplo:)[^`(\[]*$",
+    re.I)
+
+
+def eh_escrita(trecho):
+    """A ref é destino de escrita da skill (último verbo do trecho é de escrita)."""
+    achados = RE_VERBO.findall(trecho)
+    return bool(achados) and achados[-1].lower() in VERBOS_ESCRITA
+
+
+def eh_exemplo_em_prosa(trecho):
+    """A ref foi introduzida como exemplo ('e.g. `x`'), não como dependência."""
+    return bool(RE_EXEMPLO.search(trecho))
 
 
 def achar_raiz_plugin(skill_dir):
@@ -213,7 +271,15 @@ def auditar_skill(caminho):
     achados = [{"tipo": "front-matter", "sev": QUEBRA, "detalhe": p}
                for p in problemas_front_matter(texto)]
     raiz = achar_raiz_plugin(d)
+    # Uma ref só é dispensada pelo contexto se TODAS as ocorrências dela forem
+    # escrita ou exemplo: basta uma frase que a carrega para ela voltar a valer.
+    so_contexto = {}
+    for ref, trecho in refs_com_contexto(texto):
+        dispensa = eh_escrita(trecho) or eh_exemplo_em_prosa(trecho)
+        so_contexto[ref] = so_contexto.get(ref, True) and dispensa
     for ref in extrair_refs(texto):
+        if so_contexto.get(ref):
+            continue
         estado = classificar_ref(ref, d, raiz)
         if estado == "ausente":
             achados.append({"tipo": "ref-ausente", "sev": QUEBRA, "detalhe": ref})
