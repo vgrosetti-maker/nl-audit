@@ -1,0 +1,179 @@
+# -*- coding: utf-8 -*-
+"""Suíte do scan_skills.py — com os dois falsos positivos medidos congelados.
+
+Detector que nunca acusou nada não prova nada; detector que acusa tudo prova
+menos ainda. Em 15/08/2026 o rascunho deste scan apontou 12 skills "quebradas"
+de 248 e as duas que eu abri à mão eram falso positivo:
+
+  - `exact/path/to/test.py` em superpowers:writing-plans → caminho DIDÁTICO;
+  - `references/backlink-quality.md` em claude-seo:seo-backlinks → o arquivo
+    EXISTE, em `skills/seo/references/`, compartilhado entre skills irmãs.
+
+Os dois viraram teste. Cada invariante tem as duas pontas: o defeito injetado
+de propósito TEM que acusar, e o caso legítimo NÃO pode.
+"""
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from scan_skills import (achar_raiz_plugin, auditar_skill, classificar_ref,
+                         eh_ilustrativa, extrair_refs, parece_caminho,
+                         problemas_front_matter, varrer)
+
+FM = "---\nname: teste\ndescription: skill de teste\n---\n\n"
+
+
+def montar(raiz, skill, corpo, recursos=()):
+    """Cria <raiz>/skills/<skill>/SKILL.md e os recursos pedidos (relativos à raiz)."""
+    d = os.path.join(raiz, "skills", skill)
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "SKILL.md"), "w", encoding="utf-8") as f:
+        f.write(corpo)
+    for r in recursos:
+        alvo = os.path.join(raiz, r)
+        os.makedirs(os.path.dirname(alvo), exist_ok=True)
+        with open(alvo, "w", encoding="utf-8") as fr:
+            fr.write("x")
+    return os.path.join(d, "SKILL.md")
+
+
+class TestIlustrativa(unittest.TestCase):
+    def test_caminho_didatico_nao_e_dependencia(self):
+        # ponta negativa: nenhum destes pode virar achado
+        for ref in ("exact/path/to/test.py", "path/to/file.py", "/path/to/x.json",
+                    "scripts/YOUR_SCRIPT.py", "references/<SKILL_DIR>/a.md",
+                    "caminho/para/arquivo.md", "references/${VAR}.md"):
+            self.assertTrue(eh_ilustrativa(ref), ref)
+
+    def test_referencia_real_nao_e_confundida_com_exemplo(self):
+        # ponta positiva: refs de verdade têm que passar pelo filtro
+        for ref in ("references/backlink-quality.md", "scripts/parse_html.py",
+                    "assets/tokens.css", "templates/post.md"):
+            self.assertFalse(eh_ilustrativa(ref), ref)
+
+
+class TestPareceCaminho(unittest.TestCase):
+    def test_prosa_em_crase_nao_e_caminho(self):
+        for ref in ("--json", "npm run build", "gsap.to()", "name:", "-Force",
+                    "https://x.com/a.md", "# titulo"):
+            self.assertFalse(parece_caminho(ref), ref)
+
+    def test_recurso_e_caminho(self):
+        for ref in ("references/a.md", "scripts/b.py", "./assets/c.json",
+                    "data/x.yaml", "hooks/h.sh"):
+            self.assertTrue(parece_caminho(ref), ref)
+
+
+class TestClassificarRef(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.raiz = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_ref_ao_lado_da_skill_e_ok(self):
+        p = montar(self.raiz, "s1", FM + "Veja `references/guia.md`.",
+                   recursos=("skills/s1/references/guia.md",))
+        self.assertEqual(classificar_ref("references/guia.md", os.path.dirname(p)), "ok")
+
+    def test_ausente_de_verdade_acusa(self):
+        # defeito injetado: o arquivo não existe em canto nenhum
+        p = montar(self.raiz, "s2", FM + "Veja `references/fantasma.md`.")
+        self.assertEqual(classificar_ref("references/fantasma.md", os.path.dirname(p)),
+                         "ausente")
+
+    def test_recurso_compartilhado_entre_skills_irmas_nao_e_ausente(self):
+        # o falso positivo do claude-seo, byte por byte
+        p = montar(self.raiz, "seo-backlinks", FM + "Load `references/backlink-quality.md`.",
+                   recursos=("skills/seo/references/backlink-quality.md",))
+        self.assertEqual(
+            classificar_ref("references/backlink-quality.md", os.path.dirname(p)),
+            "fora_da_skill")
+
+    def test_achar_raiz_plugin_sobe_ate_skills(self):
+        p = montar(self.raiz, "s3", FM + "vazio")
+        self.assertEqual(os.path.normcase(achar_raiz_plugin(os.path.dirname(p))),
+                         os.path.normcase(self.raiz))
+
+
+class TestFrontMatter(unittest.TestCase):
+    def test_sem_front_matter_acusa(self):
+        self.assertEqual(problemas_front_matter("# skill\ntexto"),
+                         ["sem front-matter (não carrega)"])
+
+    def test_faltando_campo_acusa_o_campo_certo(self):
+        probs = problemas_front_matter("---\ndescription: x\n---\ncorpo")
+        self.assertEqual(probs, ["front-matter sem 'name:'"])
+
+    def test_front_matter_completo_fica_calado(self):
+        self.assertEqual(problemas_front_matter(FM + "corpo"), [])
+
+
+class TestAuditarSkill(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.raiz = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_skill_didatica_sai_limpa(self):
+        """O caso writing-plans: só exemplo em crase, zero achado."""
+        corpo = (FM + "Escreva o plano assim:\n\n"
+                 "- Create: `exact/path/to/file.py`\n"
+                 "- Modify: `exact/path/to/existing.py:123-145`\n"
+                 "- Test: `tests/exact/path/to/test.py`\n")
+        p = montar(self.raiz, "writing-plans", corpo)
+        self.assertEqual(auditar_skill(p), [])
+
+    def test_skill_quebrada_de_verdade_acusa_uma_vez(self):
+        corpo = FM + "Rode `scripts/sumiu.py` antes de tudo."
+        p = montar(self.raiz, "quebrada", corpo)
+        achados = auditar_skill(p)
+        self.assertEqual([a["tipo"] for a in achados], ["ref-ausente"])
+        self.assertEqual(achados[0]["sev"], "quebra")
+
+    def test_compartilhado_e_aviso_nao_quebra(self):
+        corpo = FM + "Load `references/backlink-quality.md`."
+        p = montar(self.raiz, "seo-backlinks", corpo,
+                   recursos=("skills/seo/references/backlink-quality.md",))
+        achados = auditar_skill(p)
+        self.assertEqual([a["tipo"] for a in achados], ["ref-fora-da-skill"])
+        self.assertEqual(achados[0]["sev"], "aviso")
+
+    def test_caminho_de_outra_maquina_acusa(self):
+        corpo = FM + "Config em /home/ubuntu/.claude/x.json e C:\\Users\\joao\\y.md"
+        p = montar(self.raiz, "estranha", corpo)
+        tipos = [a["tipo"] for a in auditar_skill(p)]
+        self.assertEqual(tipos.count("caminho-de-outra-maquina"), 2)
+
+    def test_caminho_do_vitor_nao_acusa(self):
+        corpo = FM + "Fonte em C:\\Users\\vitor\\tools e /Users/vitor/x.md"
+        p = montar(self.raiz, "propria", corpo)
+        self.assertEqual(auditar_skill(p), [])
+
+    def test_ref_repetida_conta_uma_vez_so(self):
+        corpo = FM + "`scripts/sumiu.py` e de novo `scripts/sumiu.py`."
+        p = montar(self.raiz, "repetida", corpo)
+        self.assertEqual(len(auditar_skill(p)), 1)
+
+    def test_varrer_acha_todas_e_so_suja_tem_achado(self):
+        montar(self.raiz, "limpa", FM + "sem refs")
+        montar(self.raiz, "suja", FM + "`scripts/nada.py`")
+        res = varrer([self.raiz])
+        self.assertEqual(len(res), 2)
+        self.assertEqual(sum(1 for v in res.values() if v), 1)
+
+
+class TestExtrairRefs(unittest.TestCase):
+    def test_pega_crase_e_markdown_link(self):
+        refs = extrair_refs("veja `references/a.md` e [b](scripts/b.py) e `--flag`")
+        self.assertEqual(refs, ["references/a.md", "scripts/b.py"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
