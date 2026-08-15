@@ -12,6 +12,7 @@ de 248 e as duas que eu abri à mão eram falso positivo:
 Os dois viraram teste. Cada invariante tem as duas pontas: o defeito injetado
 de propósito TEM que acusar, e o caso legítimo NÃO pode.
 """
+import json
 import os
 import sys
 import tempfile
@@ -19,7 +20,8 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from scan_skills import (achar_raiz_plugin, auditar_skill, classificar_ref, sem_ancora,
+from scan_skills import (achar_raiz_plugin, aplicar_allowlist, auditar_skill, carregar_allowlist,
+                         classificar_ref, sem_ancora,
                          eh_saida, versoes_ativas, _versao_obsoleta,
                          eh_ilustrativa, extrair_refs, parece_caminho,
                          problemas_front_matter, varrer)
@@ -401,3 +403,104 @@ class TestContextoDaFrase(unittest.TestCase):
         self.assertEqual(self._tipos(
             "Veja, por exemplo, `references/a.md`.\n\nCarregue `references/b.md`.\n"),
             ["ref-ausente"])
+
+
+class TestAllowlist(unittest.TestCase):
+    """Allowlist de defeito de terceiro - com as duas pontas.
+
+    Ponta positiva: achado declarado sai do placar de quebras.
+    Ponta negativa (a que importa): a mesma declaracao NAO pode silenciar skill
+    nossa nem skill de usuario, e declaracao incompleta derruba o scan.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = self.tmp.name
+        self._old = os.environ.get("USERPROFILE")
+        os.environ["USERPROFILE"] = self.home
+        self.addCleanup(lambda: os.environ.__setitem__("USERPROFILE", self._old)
+                        if self._old is not None else None)
+
+    def _skill_em(self, mercado, plugin, skill):
+        d = os.path.join(self.home, ".claude", "plugins", "cache",
+                         mercado, plugin, "1.0.0", "skills", skill)
+        os.makedirs(d, exist_ok=True)
+        return os.path.join(d, "SKILL.md")
+
+    ENTRADA = {"plugin": "x", "skill": "barba-js", "tipo": "ref-ausente",
+               "detalhe": "examples/", "motivo": "pacote incompleto",
+               "issue": "https://github.com/o/r/issues/8", "data": "2026-08-15"}
+    ACHADO = {"tipo": "ref-ausente", "sev": "quebra", "detalhe": "examples/"}
+
+    def test_terceiro_declarado_sai_do_placar(self):
+        p = self._skill_em("claude-design-skillstack", "barba-js", "barba-js")
+        limpo, silenciados, mortas = aplicar_allowlist({p: [dict(self.ACHADO)]},
+                                                       [dict(self.ENTRADA)])
+        self.assertEqual(limpo[p], [])
+        self.assertEqual(len(silenciados), 1)
+        self.assertEqual(mortas, [])
+
+    def test_skill_nossa_nao_pode_ser_silenciada(self):
+        # ponta negativa: mesmo achado, mesma entrada, plugin nord-leads
+        p = self._skill_em("nord-leads", "nordleads-time", "barba-js")
+        limpo, silenciados, _ = aplicar_allowlist({p: [dict(self.ACHADO)]},
+                                                  [dict(self.ENTRADA)])
+        self.assertEqual(len(limpo[p]), 1)
+        self.assertEqual(silenciados, [])
+
+    def test_skill_de_usuario_fora_do_cache_nao_pode_ser_silenciada(self):
+        d = os.path.join(self.home, ".claude", "skills", "barba-js")
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, "SKILL.md")
+        limpo, silenciados, _ = aplicar_allowlist({p: [dict(self.ACHADO)]},
+                                                  [dict(self.ENTRADA)])
+        self.assertEqual(len(limpo[p]), 1)
+        self.assertEqual(silenciados, [])
+
+    def test_entrada_de_outra_skill_nao_vale(self):
+        p = self._skill_em("claude-design-skillstack", "barba-js", "lottie-animations")
+        limpo, silenciados, _ = aplicar_allowlist({p: [dict(self.ACHADO)]},
+                                                  [dict(self.ENTRADA)])
+        self.assertEqual(len(limpo[p]), 1)
+        self.assertEqual(silenciados, [])
+
+    def test_entrada_morta_e_denunciada(self):
+        p = self._skill_em("claude-design-skillstack", "barba-js", "barba-js")
+        _, _, mortas = aplicar_allowlist({p: []}, [dict(self.ENTRADA)])
+        self.assertEqual(len(mortas), 1)
+
+    def _grava_allow(self, entrada):
+        alvo = os.path.join(self.tmp.name, "allowlist.json")
+        with open(alvo, "w", encoding="utf-8") as f:
+            json.dump({"entradas": [entrada]}, f)
+        return alvo
+
+    def test_sem_issue_derruba_o_scan(self):
+        e = dict(self.ENTRADA, issue="")
+        with self.assertRaises(ValueError):
+            carregar_allowlist(self._grava_allow(e))
+
+    def test_issue_que_nao_e_url_derruba_o_scan(self):
+        e = dict(self.ENTRADA, issue="pedi no discord")
+        with self.assertRaises(ValueError):
+            carregar_allowlist(self._grava_allow(e))
+
+    def test_sem_motivo_derruba_o_scan(self):
+        e = dict(self.ENTRADA, motivo="   ")
+        with self.assertRaises(ValueError):
+            carregar_allowlist(self._grava_allow(e))
+
+    def test_data_fora_do_formato_derruba_o_scan(self):
+        e = dict(self.ENTRADA, data="ontem")
+        with self.assertRaises(ValueError):
+            carregar_allowlist(self._grava_allow(e))
+
+    def test_allowlist_ausente_e_lista_vazia(self):
+        self.assertEqual(carregar_allowlist(
+            os.path.join(self.tmp.name, "nao-existe.json")), [])
+
+    def test_allowlist_do_repo_e_valida(self):
+        os.environ["USERPROFILE"] = self._old or self.home
+        entradas = carregar_allowlist()
+        self.assertTrue(entradas, "allowlist.json do repo deveria ter as 2 entradas")

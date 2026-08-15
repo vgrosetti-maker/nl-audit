@@ -349,6 +349,76 @@ def _versao_obsoleta(caminho, ativos, raiz_cache):
     return not any(p.startswith(a + os.sep) for a in ativos)
 
 
+ALLOWLIST_JSON = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "allowlist.json")
+CAMPOS_ALLOW = ("skill", "tipo", "detalhe", "motivo", "issue", "data")
+
+
+def carregar_allowlist(caminho=ALLOWLIST_JSON):
+    """Entradas de defeito conhecido de TERCEIRO, sempre com issue e data.
+
+    Fail-closed: arquivo ilegível ou entrada sem os 6 campos derruba o scan em
+    vez de silenciar achado. Allowlist sem issue aberta é esquecimento com cara
+    de relatório limpo — o dia em que o upstream conserta ninguém descobre.
+    """
+    if not os.path.exists(caminho):
+        return []
+    with open(caminho, encoding="utf-8") as f:
+        dados = json.load(f)
+    entradas = dados.get("entradas") or []
+    for i, e in enumerate(entradas):
+        faltando = [c for c in CAMPOS_ALLOW if not str(e.get(c, "")).strip()]
+        if faltando:
+            raise ValueError(
+                f"allowlist[{i}]: campo obrigatório vazio: {', '.join(faltando)}")
+        if not str(e["issue"]).startswith("http"):
+            raise ValueError(f"allowlist[{i}]: 'issue' precisa ser URL da issue aberta")
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", str(e["data"])):
+            raise ValueError(f"allowlist[{i}]: 'data' precisa ser AAAA-MM-DD")
+    return entradas
+
+
+def eh_de_terceiro(caminho):
+    """Só skill empacotada por outro dono pode entrar na allowlist.
+
+    Skill nossa (marketplace `nord-leads`) e skill de usuário em `~/.claude/skills`
+    são responsabilidade nossa: defeito ali se conserta, não se declara conhecido.
+    """
+    p = os.path.normcase(os.path.abspath(caminho)).replace("\\", "/")
+    raiz_cache = os.path.normcase(os.path.abspath(
+        os.path.expanduser(r"~\.claude\plugins\cache"))).replace("\\", "/")
+    if not p.startswith(raiz_cache + "/"):
+        return False
+    mercado = p[len(raiz_cache) + 1:].split("/")[0]
+    return mercado != "nord-leads"
+
+
+def _casa(entrada, caminho, achado):
+    return (entrada["skill"] == os.path.basename(os.path.dirname(caminho))
+            and entrada["tipo"] == achado["tipo"]
+            and entrada["detalhe"] in achado["detalhe"]
+            and eh_de_terceiro(caminho))
+
+
+def aplicar_allowlist(res, entradas):
+    """Separa achados conhecidos. Devolve (res_limpo, silenciados, mortas)."""
+    silenciados, usadas = [], set()
+    limpo = {}
+    for caminho, achados in res.items():
+        restantes = []
+        for a in achados:
+            casou = next((i for i, e in enumerate(entradas)
+                          if _casa(e, caminho, a)), None)
+            if casou is None:
+                restantes.append(a)
+            else:
+                usadas.add(casou)
+                silenciados.append((caminho, a, entradas[casou]))
+        limpo[caminho] = restantes
+    mortas = [e for i, e in enumerate(entradas) if i not in usadas]
+    return limpo, silenciados, mortas
+
+
 def varrer(raizes, so_ativas=True):
     resultado = {}
     ativos = versoes_ativas() if so_ativas else set()
@@ -374,23 +444,38 @@ def main(argv=None):
                     help="só o que impede a skill de funcionar")
     ap.add_argument("--todas-versoes", action="store_true",
                     help="varre também versões velhas em cache (ruído)")
+    ap.add_argument("--sem-allowlist", action="store_true",
+                    help="ignora allowlist.json e mostra o acervo cru")
     a = ap.parse_args(argv)
 
     res = varrer(a.raiz or RAIZES_PADRAO, so_ativas=not a.todas_versoes)
     if a.quebras:
         res = {k: [x for x in v if x["sev"] == QUEBRA] for k, v in res.items()}
+    silenciados, mortas = [], []
+    if not a.sem_allowlist:
+        res, silenciados, mortas = aplicar_allowlist(res, carregar_allowlist())
     sujas = {k: v for k, v in res.items() if v}
 
     if a.json:
-        print(json.dumps({"total": len(res), "com_achado": len(sujas), "itens": sujas},
+        print(json.dumps({"total": len(res), "com_achado": len(sujas), "itens": sujas,
+                          "conhecidos": [{"caminho": c, "achado": x, "allow": e}
+                                         for c, x, e in silenciados],
+                          "allowlist_morta": mortas},
                          ensure_ascii=False, indent=2))
     else:
-        print(f"SKILL.md varridas: {len(res)} | com achado: {len(sujas)}")
+        print(f"SKILL.md varridas: {len(res)} | com achado: {len(sujas)}"
+              f" | conhecidos (allowlist): {len(silenciados)}")
         for p, achados in sorted(sujas.items()):
             print(f"\n### {os.path.basename(os.path.dirname(p))}")
             print(f"    {p}")
             for x in achados:
                 print(f"    [{x['sev']}] {x['tipo']}: {x['detalhe']}")
+        for c, x, e in silenciados:
+            print(f"\n[conhecido] {os.path.basename(os.path.dirname(c))}: "
+                  f"{x['tipo']}: {x['detalhe']}\n    {e['motivo']} | {e['issue']} ({e['data']})")
+        for e in mortas:
+            print(f"\n[allowlist morta] {e['skill']}: {e['detalhe']} não aparece mais "
+                  f"- confira {e['issue']} e apague a entrada")
     return 1 if any(x["sev"] == QUEBRA for v in sujas.values() for x in v) else 0
 
 
