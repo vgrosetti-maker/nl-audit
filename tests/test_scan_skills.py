@@ -307,3 +307,41 @@ class TestVersaoAtiva(unittest.TestCase):
 
     def test_json_ilegivel_nao_derruba_o_scan(self):
         self.assertIsInstance(versoes_ativas("/nao/existe/installed.json"), set)
+
+
+class TestRefRelativoARaizDoPlugin(unittest.TestCase):
+    """FP real no 4 congelado: `extensions/ahrefs/install.sh` do claude-seo
+    existe a partir da raiz do plugin, nao da pasta da skill."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.raiz = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _plugin(self):
+        # <raiz>/plug/.claude-plugin  +  <raiz>/plug/skills/s/SKILL.md
+        d = os.path.join(self.raiz, "plug")
+        os.makedirs(os.path.join(d, ".claude-plugin"), exist_ok=True)
+        sk = os.path.join(d, "skills", "s")
+        os.makedirs(sk, exist_ok=True)
+        with open(os.path.join(sk, "SKILL.md"), "w", encoding="utf-8") as f:
+            f.write(FM + "Rode `extensions/ahrefs/install.sh`.\n")
+        return d, sk
+
+    def test_ref_a_partir_da_raiz_do_plugin_e_ok(self):
+        d, sk = self._plugin()
+        alvo = os.path.join(d, "extensions", "ahrefs", "install.sh")
+        os.makedirs(os.path.dirname(alvo), exist_ok=True)
+        with open(alvo, "w", encoding="utf-8") as f:
+            f.write("x")
+        self.assertEqual(
+            classificar_ref("extensions/ahrefs/install.sh", sk), "ok")
+        self.assertEqual(auditar_skill(os.path.join(sk, "SKILL.md")), [])
+
+    def test_ref_que_nao_existe_em_lugar_nenhum_continua_ausente(self):
+        # ponta negativa: sem o arquivo na raiz, o achado tem que voltar
+        d, sk = self._plugin()
+        achados = auditar_skill(os.path.join(sk, "SKILL.md"))
+        self.assertEqual([a["tipo"] for a in achados], ["ref-ausente"])

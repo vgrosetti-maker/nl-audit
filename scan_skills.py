@@ -145,17 +145,26 @@ def extrair_refs(texto):
 
 
 def achar_raiz_plugin(skill_dir):
-    """Sobe até a pasta que contém `skills/` — a raiz onde vivem os recursos
-    compartilhados entre skills irmãs."""
+    """Sobe até a raiz do PLUGIN — onde vivem os recursos compartilhados.
+
+    A raiz é marcada por `.claude-plugin/` ou `plugin.json`. Sem esse marco,
+    cai no pai do `skills/` mais alto. Parar no primeiro `skills/` erra em
+    plugin com extensões (`<raiz>/extensions/x/skills/<skill>`): os refs da
+    skill sao relativos a `<raiz>`, nao a `<raiz>/extensions/x`.
+    """
     d = os.path.abspath(skill_dir)
-    for _ in range(6):
+    candidato = None
+    for _ in range(8):
         pai = os.path.dirname(d)
+        if os.path.isdir(os.path.join(d, ".claude-plugin")) or \
+                os.path.isfile(os.path.join(d, "plugin.json")):
+            return d
         if os.path.basename(d).lower() == "skills":
-            return pai
+            candidato = pai
         if pai == d:
             break
         d = pai
-    return os.path.dirname(os.path.abspath(skill_dir))
+    return candidato or os.path.dirname(os.path.abspath(skill_dir))
 
 
 def classificar_ref(ref, skill_dir, raiz_plugin=None):
@@ -169,6 +178,9 @@ def classificar_ref(ref, skill_dir, raiz_plugin=None):
     if os.path.exists(os.path.join(skill_dir, alvo)):
         return "ok"
     raiz = raiz_plugin or achar_raiz_plugin(skill_dir)
+    # ref relativo à raiz do plugin é convenção legítima, não quebra
+    if os.path.exists(os.path.join(raiz, alvo)):
+        return "ok"
     # o mesmo recurso, compartilhado por outra skill do mesmo plugin
     for base, _dirs, _arqs in os.walk(raiz):
         if os.path.exists(os.path.join(base, alvo)):
