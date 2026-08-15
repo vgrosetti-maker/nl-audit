@@ -58,6 +58,19 @@ ARTEFATOS_DO_ALVO = {"robots.txt", "llms.txt", "sitemap.xml", "humans.txt",
                      "ads.txt", "security.txt", "manifest.json", "favicon.ico",
                      "netlify.toml", "package.json", "sw.js"}
 
+# Caminho que a skill GRAVA (relatório, plano, handoff) ou que vive no repo
+# ALVO, não recurso empacotado junto da skill. Terceiro falso positivo medido em
+# 15/08/2026: `_qa/mobile/...`, `blog/registry.json`, `graphify-out/graph.json`,
+# `netlify/functions/prospect-search.js` foram acusados de "ref-ausente" quando
+# nenhum deles pode existir antes de a skill rodar.
+PASTAS_DE_SAIDA = (
+    "_qa/", "_orquestra/", "blog/", "backlog/", "graphify-out/", "plans/",
+    ".scratch/", ".claude/", ".superpowers/", "docs/agents/", "netlify/",
+)
+
+# Fonte de verdade de qual versão de cada plugin o CLI carrega hoje.
+INSTALLED_JSON = os.path.expanduser(r"~\.claude\plugins\installed_plugins.json")
+
 RE_REF = re.compile(
     r"`([^`\n]{2,160}?)`|\]\(([^)\s]{2,160}?)\)"
 )
@@ -75,6 +88,17 @@ def eh_ilustrativa(ref):
     if os.path.basename(baixo) in NOMES_ILUSTRATIVOS:
         return True
     return False
+
+
+def eh_saida(ref):
+    """Artefato produzido pela skill ou arquivo do repo alvo — não dependência.
+
+    Só conta prefixo: `plans/README.md` é saída, mas `skills/x/plans.md` não.
+    """
+    normal = ref.replace("\\", "/")
+    if normal.startswith("./"):   # lstrip("./") comeria o ponto de `.claude/`
+        normal = normal[2:]
+    return normal.startswith(PASTAS_DE_SAIDA)
 
 
 def sem_ancora(ref):
@@ -135,9 +159,12 @@ def achar_raiz_plugin(skill_dir):
 
 
 def classificar_ref(ref, skill_dir, raiz_plugin=None):
-    """'ok' | 'ilustrativa' | 'fora_da_skill' | 'ausente'."""
+    """'ok' | 'ilustrativa' | 'gerado' | 'fora_da_skill' | 'ausente'."""
     if eh_ilustrativa(ref):
         return "ilustrativa"
+    if eh_saida(ref) and not os.path.exists(
+            os.path.join(skill_dir, ref.replace("\\", "/"))):
+        return "gerado"
     alvo = ref.replace("\\", "/").lstrip("./")
     if os.path.exists(os.path.join(skill_dir, alvo)):
         return "ok"
@@ -186,14 +213,77 @@ def auditar_skill(caminho):
     return achados
 
 
-def varrer(raizes):
+def _semver(nome):
+    partes = re.findall(r"\d+", nome)
+    return tuple(int(x) for x in partes[:4]) if partes else (-1,)
+
+
+def versoes_ativas(installed_json=INSTALLED_JSON):
+    """Pasta de versão que o CLI carrega hoje, por plugin em cache.
+
+    Fonte de verdade: `installed_plugins.json`. Quando o installPath declarado
+    não existe no disco (plugin removido, clone movido), cai no maior semver da
+    pasta do plugin. Sem esse filtro o scan lê 10 cópias de nordleads-time e
+    conta o mesmo achado 10 vezes — inclusive em skills já corrigidas.
+    """
+    ativos, declarados = set(), set()
+    try:
+        with open(installed_json, encoding="utf-8") as f:
+            dados = json.load(f)
+    except (OSError, ValueError):
+        dados = {}
+    for entradas in (dados.get("plugins") or {}).values():
+        for e in entradas or []:
+            p = e.get("installPath")
+            if not p:
+                continue
+            declarados.add(os.path.normcase(os.path.dirname(os.path.abspath(p))))
+            if os.path.isdir(p):
+                ativos.add(os.path.normcase(os.path.abspath(p)))
+    # fallback: plugin em cache sem installPath vivo → maior versão no disco
+    raiz_cache = os.path.expanduser(r"~\.claude\plugins\cache")
+    if os.path.isdir(raiz_cache):
+        for mercado in os.listdir(raiz_cache):
+            dm = os.path.join(raiz_cache, mercado)
+            if not os.path.isdir(dm):
+                continue
+            for plugin in os.listdir(dm):
+                dp = os.path.join(dm, plugin)
+                if not os.path.isdir(dp):
+                    continue
+                chave = os.path.normcase(os.path.abspath(dp))
+                if any(a.startswith(chave + os.sep) for a in ativos):
+                    continue
+                vers = [v for v in os.listdir(dp)
+                        if os.path.isdir(os.path.join(dp, v))]
+                if vers:
+                    melhor = sorted(vers, key=_semver)[-1]
+                    ativos.add(os.path.normcase(
+                        os.path.abspath(os.path.join(dp, melhor))))
+    return ativos
+
+
+def _versao_obsoleta(caminho, ativos, raiz_cache):
+    """SKILL.md dentro de `plugins/cache` mas fora da versão ativa do plugin."""
+    p = os.path.normcase(os.path.abspath(caminho))
+    if not p.startswith(raiz_cache + os.sep):
+        return False          # skill de usuário, fora do cache: sempre varre
+    return not any(p.startswith(a + os.sep) for a in ativos)
+
+
+def varrer(raizes, so_ativas=True):
     resultado = {}
+    ativos = versoes_ativas() if so_ativas else set()
+    raiz_cache = os.path.normcase(
+        os.path.abspath(os.path.expanduser(r"~\.claude\plugins\cache")))
     for raiz in raizes:
         if not os.path.isdir(raiz):
             continue
         for base, _dirs, arqs in os.walk(raiz):
             if "SKILL.md" in arqs:
                 p = os.path.join(base, "SKILL.md")
+                if so_ativas and _versao_obsoleta(p, ativos, raiz_cache):
+                    continue
                 resultado[p] = auditar_skill(p)
     return resultado
 
@@ -204,9 +294,11 @@ def main(argv=None):
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--quebras", action="store_true",
                     help="só o que impede a skill de funcionar")
+    ap.add_argument("--todas-versoes", action="store_true",
+                    help="varre também versões velhas em cache (ruído)")
     a = ap.parse_args(argv)
 
-    res = varrer(a.raiz or RAIZES_PADRAO)
+    res = varrer(a.raiz or RAIZES_PADRAO, so_ativas=not a.todas_versoes)
     if a.quebras:
         res = {k: [x for x in v if x["sev"] == QUEBRA] for k, v in res.items()}
     sujas = {k: v for k, v in res.items() if v}

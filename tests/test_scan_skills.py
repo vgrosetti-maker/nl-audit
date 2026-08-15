@@ -20,6 +20,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from scan_skills import (achar_raiz_plugin, auditar_skill, classificar_ref, sem_ancora,
+                         eh_saida, versoes_ativas, _versao_obsoleta,
                          eh_ilustrativa, extrair_refs, parece_caminho,
                          problemas_front_matter, varrer)
 
@@ -240,3 +241,69 @@ class TestArtefatoDoAlvo(unittest.TestCase):
     def test_nome_solto_com_barra_continua_valendo(self):
         self.assertTrue(parece_caminho("scripts/b.py"))
         self.assertFalse(parece_caminho("README.md"))
+
+
+class TestSaida(unittest.TestCase):
+    """FP real nº 3 congelado: caminho que a skill GRAVA nao e dependencia."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.raiz = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_artefato_gerado_nao_acusa(self):
+        corpo = FM + "Grave o laudo em `_qa/mobile/2026-08-03-2259-e3d51c4.md`."
+        p = montar(self.raiz, "mob", corpo)
+        self.assertEqual(auditar_skill(p), [])
+
+    def test_repo_alvo_nao_acusa(self):
+        corpo = FM + "Leia `graphify-out/graph.json` e `netlify/functions/x.js`."
+        p = montar(self.raiz, "gr", corpo)
+        self.assertEqual(auditar_skill(p), [])
+
+    def test_recurso_de_verdade_continua_acusando(self):
+        # ponta negativa: a allowlist nao pode cegar pasta de recurso
+        p = montar(self.raiz, "seo", FM + "Carrega `references/fantasma.md`.")
+        self.assertEqual([a["tipo"] for a in auditar_skill(p)], ["ref-ausente"])
+
+    def test_prefixo_e_nao_substring(self):
+        # `skills/x/plans.md` nao vira saida so por conter "plans"
+        self.assertFalse(eh_saida("references/plans/guia.md"))
+        self.assertTrue(eh_saida("plans/README.md"))
+        self.assertTrue(eh_saida(".claude/settings.json"))  # lstrip("./") comeria o ponto
+
+    def test_arquivo_que_existe_continua_ok(self):
+        corpo = FM + "Veja `blog/DNA.md`."
+        p = montar(self.raiz, "b1", corpo, recursos=("skills/b1/blog/DNA.md",))
+        self.assertEqual(classificar_ref("blog/DNA.md", os.path.dirname(p)), "ok")
+
+
+class TestVersaoAtiva(unittest.TestCase):
+    """10 copias de nordleads-time em cache multiplicavam o mesmo achado."""
+
+    def setUp(self):
+        self.cache = os.path.normcase(
+            os.path.abspath(os.path.join(os.sep, "c", "plugins", "cache")))
+        self.ativa = os.path.join(self.cache, "mkt", "plug", "4.17.0")
+        self.ativos = {os.path.normcase(self.ativa)}
+
+    def _skill(self, base):
+        return os.path.join(base, "skills", "s", "SKILL.md")
+
+    def test_versao_ativa_e_varrida(self):
+        self.assertFalse(_versao_obsoleta(self._skill(self.ativa), self.ativos, self.cache))
+
+    def test_versao_velha_e_pulada(self):
+        velha = os.path.join(self.cache, "mkt", "plug", "4.6.0")
+        self.assertTrue(_versao_obsoleta(self._skill(velha), self.ativos, self.cache))
+
+    def test_skill_de_usuario_fora_do_cache_nunca_e_pulada(self):
+        # ponta negativa: o filtro nao pode sumir com ~/.claude/skills
+        fora = os.path.abspath(
+            os.path.join(os.sep, "c", ".claude", "skills", "x", "SKILL.md"))
+        self.assertFalse(_versao_obsoleta(fora, self.ativos, self.cache))
+
+    def test_json_ilegivel_nao_derruba_o_scan(self):
+        self.assertIsInstance(versoes_ativas("/nao/existe/installed.json"), set)
