@@ -51,6 +51,13 @@ NOMES_ILUSTRATIVOS = {"file.py", "test.py", "foo.py", "bar.py", "example.md",
 PASTAS_DE_RECURSO = ("references/", "scripts/", "assets/", "templates/",
                      "examples/", "data/", "schema/", "hooks/")
 
+# Artefato do SITE que a skill audita, não recurso que a skill carrega.
+# `web-quality-skills` cita robots.txt/llms.txt como coisa a conferir no alvo;
+# cobrar esses arquivos dentro da pasta da skill é falso positivo.
+ARTEFATOS_DO_ALVO = {"robots.txt", "llms.txt", "sitemap.xml", "humans.txt",
+                     "ads.txt", "security.txt", "manifest.json", "favicon.ico",
+                     "netlify.toml", "package.json", "sw.js"}
+
 RE_REF = re.compile(
     r"`([^`\n]{2,160}?)`|\]\(([^)\s]{2,160}?)\)"
 )
@@ -70,6 +77,14 @@ def eh_ilustrativa(ref):
     return False
 
 
+def sem_ancora(ref):
+    """`references/A11Y-PATTERNS.md#skip-link` aponta para um arquivo que
+    EXISTE; a âncora é seção dentro dele. Some antes de qualquer exists()."""
+    if not ref or ref.startswith("#"):
+        return ref
+    return re.split(r"[#?]", ref, 1)[0].rstrip()
+
+
 def parece_caminho(ref):
     """Distingue `references/x.md` de prosa em crase como `--json` ou `npm run`."""
     if not ref or ref.startswith(("-", "#", "@")) or " " in ref.strip():
@@ -77,8 +92,18 @@ def parece_caminho(ref):
     if "\n" in ref or "://" in ref:
         return False
     normal = ref.replace("\\", "/")
+    # pasta de recurso ganha: `assets/robots.txt` é arquivo da skill mesmo
     if normal.startswith(PASTAS_DE_RECURSO):
         return True
+    if os.path.basename(normal) in ARTEFATOS_DO_ALVO:
+        return False
+    # `/llms.txt` é caminho de URL na raiz do site auditado, não recurso local
+    if normal.startswith("/"):
+        return False
+    # nome solto (`robots.txt`, `README.md`) é prosa: recurso de skill mora
+    # numa pasta, então exigir pelo menos um separador
+    if "/" not in normal:
+        return False
     # caminho relativo com extensão de arquivo de recurso
     return bool(re.match(r"^[\w./-]+\.(md|py|json|sh|ps1|txt|ya?ml|js|mjs|css)$", normal))
 
@@ -87,7 +112,7 @@ def extrair_refs(texto):
     """Refs candidatas de uma SKILL.md, sem duplicata e em ordem estável."""
     vistos, saida = set(), []
     for m in RE_REF.finditer(texto):
-        ref = (m.group(1) or m.group(2) or "").strip()
+        ref = sem_ancora((m.group(1) or m.group(2) or "").strip())
         if not parece_caminho(ref) or ref in vistos:
             continue
         vistos.add(ref)

@@ -19,7 +19,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from scan_skills import (achar_raiz_plugin, auditar_skill, classificar_ref,
+from scan_skills import (achar_raiz_plugin, auditar_skill, classificar_ref, sem_ancora,
                          eh_ilustrativa, extrair_refs, parece_caminho,
                          problemas_front_matter, varrer)
 
@@ -177,3 +177,66 @@ class TestExtrairRefs(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestAncora(unittest.TestCase):
+    """FP real nº1 congelado: web-quality-skills:accessibility citava
+    `references/A11Y-PATTERNS.md#skip-link` e o scan cobrava o arquivo
+    com a ancora colada no nome."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.raiz = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_ancora_nao_vira_parte_do_nome(self):
+        self.assertEqual(sem_ancora("references/A11Y-PATTERNS.md#skip-link"),
+                         "references/A11Y-PATTERNS.md")
+
+    def test_ref_so_ancora_fica_intacta_e_e_rejeitada(self):
+        self.assertEqual(sem_ancora("#skip-link"), "#skip-link")
+
+    def test_arquivo_que_existe_com_ancora_nao_acusa(self):
+        corpo = FM + "Veja `references/guia.md#secao`."
+        p = montar(self.raiz, "a11y", corpo,
+                   recursos=("skills/a11y/references/guia.md",))
+        self.assertEqual(auditar_skill(p), [])
+
+    def test_ancora_em_arquivo_ausente_ainda_acusa(self):
+        # ponta negativa: a ancora nao pode virar anistia
+        corpo = FM + "Veja `references/fantasma.md#secao`."
+        p = montar(self.raiz, "a11y", corpo)
+        self.assertEqual([a["tipo"] for a in auditar_skill(p)], ["ref-ausente"])
+
+
+class TestArtefatoDoAlvo(unittest.TestCase):
+    """FP real nº2 congelado: `robots.txt` e `/llms.txt` sao arquivos do SITE
+    auditado, nao recurso que a skill carrega."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.raiz = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_artefato_do_site_nao_e_dependencia(self):
+        for ref in ("robots.txt", "/llms.txt", "llms.txt", "sitemap.xml"):
+            self.assertFalse(parece_caminho(ref), ref)
+
+    def test_skill_de_seo_fica_limpa(self):
+        corpo = FM + "Confira `robots.txt`, `/llms.txt` e `sitemap.xml` no site."
+        p = montar(self.raiz, "seo", corpo)
+        self.assertEqual(auditar_skill(p), [])
+
+    def test_recurso_de_verdade_na_pasta_ainda_acusa(self):
+        # ponta negativa: allowlist nao pode cegar a pasta de recurso
+        corpo = FM + "Carrega `references/robots.txt`."
+        p = montar(self.raiz, "seo", corpo)
+        self.assertEqual([a["tipo"] for a in auditar_skill(p)], ["ref-ausente"])
+
+    def test_nome_solto_com_barra_continua_valendo(self):
+        self.assertTrue(parece_caminho("scripts/b.py"))
+        self.assertFalse(parece_caminho("README.md"))
