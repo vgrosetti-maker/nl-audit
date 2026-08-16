@@ -12,7 +12,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from check_exposure import acessivel, classificar, suspeito
+from check_exposure import acessivel, classificar, suspeito, terceiro
 
 
 def h(b):
@@ -66,7 +66,7 @@ class TestAcessivel(unittest.TestCase):
 class TestClassificar(unittest.TestCase):
     def test_negativo_material_interno_acessivel_acusa(self):
         """O incidente do beaf, reinjetado: schema e auditoria servidos no ar."""
-        expostos, publicos = classificar([
+        expostos, terceiros, publicos = classificar([
             ("supabase/migrations.sql", 8100),
             ("docs/AUDITORIA.md", 4200),
             ("index.html", 12000),
@@ -81,12 +81,29 @@ class TestClassificar(unittest.TestCase):
                 ("assets/css/main.css", 3000), ("assets/js/app.js", 5000),
                 ("assets/r/hero.webp", 40000), ("sitemap.xml", 800),
                 ("robots.txt", 60), ("404.html", 1000)]
-        expostos, publicos = classificar(site)
+        expostos, terceiros, publicos = classificar(site)
         self.assertEqual(expostos, [])
         self.assertEqual(len(publicos), len(site))
 
+    def test_negativo_preview_de_terceiro_acessivel_acusa(self):
+        """O vazamento de 16/08/2026, reinjetado: a prévia de prospecção do
+        `OK Bon - RUPES BigFoot Car Detailing Center` (negocio islandes real que
+        nunca nos pediu nada) ficou 44 dias em HTTP 200 e as tres verificacoes
+        passaram verdes, porque todas cacavam material NOSSO."""
+        caso = "preview/ok-bon-rupes-bigfoot-car-detailing-center-624e6c.html"
+        expostos, terceiros, publicos = classificar([
+            (caso, 9262), ("index.html", 12000)])
+        self.assertEqual(expostos, [], "nao e interno nosso, nao pode cair nesse balde")
+        self.assertEqual([f for f, _ in terceiros], [caso])
+        self.assertEqual([f for f, _ in publicos], ["index.html"])
+
+    def test_terceiro_e_por_pasta_de_topo_nao_por_substring(self):
+        self.assertTrue(terceiro("preview/x.html"))
+        self.assertFalse(terceiro("assets/preview-hero.webp"))
+        self.assertFalse(terceiro("work/preview/menswear.html"))
+
     def test_nada_acessivel_nao_inventa_achado(self):
-        self.assertEqual(classificar([]), ([], []))
+        self.assertEqual(classificar([]), ([], [], []))
 
 
 if __name__ == "__main__":

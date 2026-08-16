@@ -39,6 +39,16 @@ SUSPEITOS_DIR = {"docs", "tests", "test", "tools", "supabase", "scripts",
 SUSPEITOS_NOME = {"package.json", "package-lock.json", "CLAUDE.md", "AGENTS.md",
                   "README.md", "netlify.toml", ".gitignore", ".gitattributes"}
 
+# Terceira categoria, nascida do vazamento de 16/08/2026: material sobre um
+# NEGÓCIO DE TERCEIRO que nunca nos pediu nada (prévia de prospecção outbound,
+# amostra de cliente-alvo). Não é interno nosso e não é o site fazendo o
+# trabalho dele, então escapava dos dois baldes: `preview/ok-bon-...html` ficou
+# 44 dias em HTTP 200 e as três verificações que temos passaram verdes, porque
+# todas procuravam material NOSSO. Publicar isso é tratamento de dado de
+# terceiro sem base declarada, não é só desleixo de deploy.
+TERCEIROS_DIR = {"preview", "previews", "prospect", "prospects", "clientes",
+                 "leads", "amostras"}
+
 UA = {"User-Agent": "Mozilla/5.0 (check-exposure)"}
 
 
@@ -74,19 +84,28 @@ def suspeito(caminho):
     return os.path.splitext(caminho)[1].lower() in SUSPEITOS_EXT
 
 
+def terceiro(caminho):
+    """Material sobre negócio de terceiro (prospecção). Pasta de topo, não substring."""
+    return caminho.split("/")[0].lower() in TERCEIROS_DIR
+
+
 def acessivel(cod, corpo, baselines):
     """200 com corpo próprio (nem home, nem página de erro do catch-all)."""
     return cod == 200 and bool(corpo) and hashlib.md5(corpo).hexdigest() not in baselines
 
 
 def classificar(acessiveis):
-    """[(caminho, bytes)] acessíveis -> (expostos, publicos). Função pura.
+    """[(caminho, bytes)] acessíveis -> (expostos, terceiros, publicos). Pura.
 
-    Exposto = acessível E interno (`suspeito`). Acessível e não suspeito é o
-    site fazendo o trabalho dele, não achado."""
+    Três baldes, não dois. Exposto = interno nosso (`suspeito`). Terceiro =
+    material de negócio alheio (`terceiro`), que também derruba o gate mas por
+    outro motivo e com outro conserto. Público = o site fazendo o trabalho
+    dele, não achado."""
     expostos = [(f, n) for f, n in acessiveis if suspeito(f)]
-    publicos = [(f, n) for f, n in acessiveis if not suspeito(f)]
-    return expostos, publicos
+    terceiros = [(f, n) for f, n in acessiveis if not suspeito(f) and terceiro(f)]
+    publicos = [(f, n) for f, n in acessiveis
+                if not suspeito(f) and not terceiro(f)]
+    return expostos, terceiros, publicos
 
 
 def main():
@@ -104,7 +123,10 @@ def main():
     baselines = {hashlib.md5(b).hexdigest() for b in (home, lixo) if b}
 
     arquivos = versionados(repo)
-    alvo = arquivos if todos else [f for f in arquivos if suspeito(f)]
+    # No modo padrão, testa interno NOSSO e material de TERCEIRO. Deixar
+    # `terceiro` de fora daqui deixaria o balde novo inalcançável sem `--all`.
+    alvo = arquivos if todos else [f for f in arquivos
+                                   if suspeito(f) or terceiro(f)]
     print("repo: %s" % repo)
     print("site: %s" % base)
     print("versionados: %d | testando: %d%s\n" %
@@ -116,18 +138,29 @@ def main():
         if acessivel(cod, corpo, baselines):
             acessiveis.append((f, len(corpo)))
 
-    expostos, publicos = classificar(acessiveis)
+    expostos, terceiros, publicos = classificar(acessiveis)
     for f, n in expostos:
-        print("  EXPOSTO  %-55s %d bytes" % (f, n))
+        print("  EXPOSTO   %-55s %d bytes" % (f, n))
+    for f, n in terceiros:
+        print("  TERCEIRO  %-55s %d bytes" % (f, n))
 
     print()
     if publicos:
         print("acessíveis e esperados (público por design): %d" % len(publicos))
     if expostos:
-        print("RESULTADO: %d arquivo(s) interno(s) acessíveis publicamente." % len(expostos))
+        print("RESULTADO: %d arquivo(s) interno(s) acessíveis publicamente."
+              % len(expostos))
         print("Corrija a lista branca em scripts/build-site.sh e republique.")
+    if terceiros:
+        print("RESULTADO: %d arquivo(s) de TERCEIRO acessíveis publicamente."
+              % len(terceiros))
+        print("Material de negócio que não nos pediu nada. Despublique e "
+              "confira se o asset remoto (imagem em CDN) também saiu do ar: "
+              "404 no HTML não apaga a imagem hospedada fora.")
+    if expostos or terceiros:
         sys.exit(1)
-    print("RESULTADO: nada interno acessível entre os %d testados." % len(alvo))
+    print("RESULTADO: nada interno nem de terceiro acessível entre os %d testados."
+          % len(alvo))
 
 
 if __name__ == "__main__":
