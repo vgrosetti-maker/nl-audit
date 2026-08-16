@@ -11,7 +11,7 @@ dos repos de marca de propósito — o auditor precisa ver a conta inteira, não
 
 | Arquivo | O que faz |
 |---|---|
-| `audit_repos.py` | Invariantes da conta GitHub (4: alertas ligados · default branch = branch de produção declarada · `.gitignore` cobre segredo onde há função serverless · endereço canônico do HTML confere com a resposta real do host) |
+| `audit_repos.py` | Invariantes da conta GitHub (5: alertas ligados · default branch = branch de produção declarada · `.gitignore` cobre segredo onde há função serverless · endereço canônico do HTML confere com a resposta real do host · workflow de CI **executou** de verdade — API de Actions, não arquivo `.yml` em disco) |
 | `check_exposure.py` | Cruza o repo com o que está no ar e acusa material interno exposto |
 | `tests/` | Suíte dos dois (`python -m unittest discover -s tests`) |
 
@@ -25,11 +25,24 @@ python audit_repos.py --recorte kurata-site,atlas-os   # subconjunto declarado
 Exige o `gh` já autenticado. Não pede nem lê credencial: se o `gh` não responder, sai **2**
 dizendo isso, em vez de fingir que auditou.
 
-**Códigos de saída** — é isso que serve de gate de CI:
+**Códigos de saída** — o formato que um gate de CI esperaria:
 
 - `0` — todos os repos do recorte no estado desejado
 - `1` — pelo menos uma violação (cada uma impressa com repo e motivo)
 - `2` — não deu para observar (`gh` fora do ar ou sem auth)
+
+**Quem roda isto sozinho, sem o Vitor na máquina:** `.github/workflows/audit.yml`,
+neste repo. Cron diário (06:00 UTC) + `workflow_dispatch` para rodar sob demanda.
+Deixou de ser gate de honra — a corrida fica registrada na aba Actions do
+`nl-audit`, então "existe o arquivo" virou "existe a execução" (a mesma invariante
+5ª que o próprio `audit_repos.py` cobra dos outros 10 repos, agora aplicada a si).
+
+**Passo de 2 minutos que só o Vitor pode dar:** o `GITHUB_TOKEN` padrão do Actions
+só enxerga o próprio repo (`nl-audit`); o auditor precisa ler os outros 9. Criar um
+PAT clássico com escopo `repo` em <https://github.com/settings/tokens>, depois
+`gh secret set GH_AUDIT_PAT --repo vgrosetti-maker/nl-audit` (cola só no prompt
+oculto do terminal). Sem isso o workflow roda, mas falha cedo com uma mensagem
+clara (`::error::secret GH_AUDIT_PAT ausente`) em vez de fingir sucesso.
 
 ## A invariante do ar (4ª)
 

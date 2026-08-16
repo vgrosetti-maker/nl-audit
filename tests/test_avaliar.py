@@ -14,19 +14,22 @@ GITIGNORE_OK = "node_modules/\n.env\n.env.*\n!.env.example\n"
 
 
 def obs(alertas=True, branch="main", gitignore=GITIGNORE_OK,
-        canonical=None, status_ar=None):
+        canonical=None, status_ar=None, ci_executado=True):
     """Estado observado de um repo. Cada campo vira None quando a coleta falhou.
 
     `canonical`: URL declarada no HTML, `""` quando o HTML foi lido e nao declara
     endereco nenhum, None quando nao deu para ler. `status_ar`: status HTTP do
     host como string, None quando o host nao respondeu (DNS, timeout, recusa).
+    `ci_executado`: default True porque a maioria dos cenarios acima nao testa
+    a invariante de CI - so as classes que a nomeiam devem variar isso.
     """
     return Observado(alertas=alertas, branch_default=branch, gitignore=gitignore,
-                     canonical=canonical, status_ar=status_ar)
+                     canonical=canonical, status_ar=status_ar, ci_executado=ci_executado)
 
 
-def dec(branch="main", serverless=True, site=False):
-    return Declaracao(branch_producao=branch, serverless=serverless, site=site)
+def dec(branch="main", serverless=True, site=False, tem_comando=True):
+    return Declaracao(branch_producao=branch, serverless=serverless, site=site,
+                      tem_comando=tem_comando)
 
 
 def motivos(rel, invariante=None):
@@ -228,7 +231,7 @@ class NaoObservadoNaoEConformidade(unittest.TestCase):
         """Sem entrada em `observado`, tudo e desconhecido — e desconhecido grita."""
         r = avaliar({"a": "main"}, {}, ["a"], {"a": dec()}, {})
         self.assertEqual(sorted(v.invariante for v in r.violacoes),
-                         ["alertas", "branch", "gitignore"])
+                         ["alertas", "branch", "ci", "gitignore"])
 
 
 class ExcecaoEPorInvariante(unittest.TestCase):
@@ -355,6 +358,76 @@ class EnderecoNoAr(unittest.TestCase):
                     {"a": obs(alertas=False, canonical="https://x.is/", status_ar="404")},
                     ["a"], {"a": dec(site=True, serverless=False)}, {})
         self.assertEqual(sorted(v.invariante for v in r.violacoes), ["alertas", "ar"])
+
+
+class ExecucaoDeCI(unittest.TestCase):
+    """Invariante nova #5 (nordleads-site#8): repo com comando de build/teste tem
+    workflow que EXECUTOU - existir o arquivo `.yml` nao prova nada, so a API de
+    Actions prova.
+    """
+
+    def test_arquivo_de_workflow_sem_execucao_e_violacao_nao_arquivo(self):
+        """O modo de falha que o ticket pede pra distinguir: workflow commitado,
+        zero corrida registrada na conta."""
+        r = avaliar(
+            repos_da_conta={"atlas-os": "main"},
+            observado={"atlas-os": obs(ci_executado=False)},
+            recorte=["atlas-os"], declarado={"atlas-os": dec()}, excecoes={},
+        )
+        self.assertEqual([v.invariante for v in r.violacoes], ["ci"])
+        self.assertIn("nenhuma execucao", motivos(r, "ci")[0])
+
+    def test_execucao_registrada_nao_e_violacao(self):
+        r = avaliar(
+            repos_da_conta={"atlas-os": "main"},
+            observado={"atlas-os": obs(ci_executado=True)},
+            recorte=["atlas-os"], declarado={"atlas-os": dec()}, excecoes={},
+        )
+        self.assertEqual(r.violacoes, [])
+
+    def test_execucao_nao_observada_e_violacao_nao_coleta_falha_dispensada(self):
+        r = avaliar(
+            repos_da_conta={"a": "main"},
+            observado={"a": obs(ci_executado=None)},
+            recorte=["a"], declarado={"a": dec()},
+            excecoes={("a", "ci"): "tentativa de dispensar coleta que falhou"},
+        )
+        self.assertEqual(r.dispensados, [])
+        self.assertIn("nao respondeu", motivos(r, "ci")[0])
+
+    def test_repo_sem_comando_sem_excecao_aparece_nomeado(self):
+        """Excecao e dado, nao presuncao: repo sem comando sem entrada em EXCECOES
+        vira violacao visivel, nao passa em branco por "nao se aplica"."""
+        r = avaliar(
+            repos_da_conta={"financas-painel": "master"},
+            observado={"financas-painel": obs(branch="master")},
+            recorte=["financas-painel"],
+            declarado={"financas-painel": dec(branch="master", tem_comando=False)},
+            excecoes={},
+        )
+        self.assertEqual([v.invariante for v in r.violacoes], ["ci"])
+
+    def test_repo_sem_comando_com_excecao_declarada_e_dispensado(self):
+        r = avaliar(
+            repos_da_conta={"automacao-dm": "main"},
+            observado={"automacao-dm": obs()},
+            recorte=["automacao-dm"],
+            declarado={"automacao-dm": dec(tem_comando=False)},
+            excecoes={("automacao-dm", "ci"): "package.json sem secao scripts"},
+        )
+        self.assertEqual(r.violacoes, [])
+        self.assertEqual([(d.repo, d.invariante) for d in r.dispensados],
+                         [("automacao-dm", "ci")])
+
+    def test_relatorio_mostra_n_a_para_repo_sem_comando(self):
+        r = avaliar(
+            repos_da_conta={"automacao-dm": "main"},
+            observado={"automacao-dm": obs()},
+            recorte=["automacao-dm"],
+            declarado={"automacao-dm": dec(tem_comando=False)},
+            excecoes={("automacao-dm", "ci"): "package.json sem secao scripts"},
+        )
+        self.assertIn("n/a (sem comando)", render(r))
 
 
 class ContratoDeSaida(unittest.TestCase):

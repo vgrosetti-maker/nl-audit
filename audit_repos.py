@@ -9,6 +9,9 @@ Invariantes de hoje, por repo do recorte:
   1. alertas    — alertas de dependência ligados (ticket nordleads-site#4)
   2. branch     — o default branch é a branch de produção declarada (#5)
   3. gitignore  — repo com função serverless ignora arquivo de segredo (#5)
+  4. ar         — o endereço canônico do HTML responde 200 no host real (#6)
+  5. ci         — repo com comando de build/teste tem workflow que EXECUTOU,
+                  não apenas arquivo de workflow existente (#8)
 """
 import base64
 import json
@@ -21,8 +24,11 @@ from collections import namedtuple
 
 OWNER = "vgrosetti-maker"
 
-Declaracao = namedtuple("Declaracao", "branch_producao serverless site")
-Observado = namedtuple("Observado", "alertas branch_default gitignore canonical status_ar")
+Declaracao = namedtuple("Declaracao", "branch_producao serverless site tem_comando",
+                        defaults=(True,))
+Observado = namedtuple("Observado",
+                       "alertas branch_default gitignore canonical status_ar ci_executado",
+                       defaults=(None,))
 
 # O recorte da rodada de reducao de risco (grill de 10/08/2026, decisao 2 do bastao).
 # Repo da conta que nao esta aqui aparece no relatorio marcado "fora do recorte" e
@@ -41,8 +47,10 @@ DECLARADO = {
     "nordvask-site":         Declaracao("master",       serverless=False, site=True),
     "atlas-os":              Declaracao("main",         serverless=True,  site=False),
     "motor-conversao":       Declaracao("main",         serverless=True,  site=False),
-    "financas-painel":       Declaracao("master",       serverless=True,  site=False),
-    "automacao-dm":          Declaracao("main",         serverless=True,  site=False),
+    "financas-painel":       Declaracao("master",       serverless=True,  site=False,
+                                        tem_comando=False),
+    "automacao-dm":          Declaracao("main",         serverless=True,  site=False,
+                                        tem_comando=False),
     "brum-fichas-app":       Declaracao("main",         serverless=True,  site=False),
     "chosenbynathalia-site": Declaracao("main",         serverless=False, site=True),
     "kurata-site":           Declaracao("main",         serverless=False, site=True),
@@ -59,6 +67,11 @@ EXCECOES = {
                            " em 6cf5bd6 ate haver host - declarar de volta ao publicar",
     ("chosenbynathalia-site", "ar"): "parado sem previsao de deploy (decisao 8); canonical"
                                      " removido em fd817ba ate haver host",
+    # As 2 excecoes declaradas do ticket #8: nenhum comando de build/teste existe hoje
+    # para o CI rodar. Nao e "arquivo de workflow ausente" - e "nao ha nada para rodar".
+    # A dispensa cai sozinha no dia em que o repo ganhar comando (medido em 16/08/2026).
+    ("automacao-dm", "ci"): "package.json sem secao scripts; nada para o workflow rodar",
+    ("financas-painel", "ci"): "publica _site/ ja commitado, sem comando de build/teste",
 }
 
 # Cada tupla e um requisito; os itens dela sao grafias aceitas do mesmo requisito.
@@ -68,11 +81,11 @@ PADROES_SEGREDO = ((".env", "*.env", "**/.env"), (".env.*", "*.env.*", "**/.env.
 
 Violacao = namedtuple("Violacao", "repo invariante motivo")
 Dispensa = namedtuple("Dispensa", "repo invariante motivo")
-Linha = namedtuple("Linha", "repo no_recorte alertas branch gitignore canonical")
+Linha = namedtuple("Linha", "repo no_recorte alertas branch gitignore canonical ci")
 Relatorio = namedtuple("Relatorio", "violacoes dispensados linhas")
 
 DESCONHECIDO = Observado(alertas=None, branch_default=None, gitignore=None,
-                         canonical=None, status_ar=None)
+                         canonical=None, status_ar=None, ci_executado=None)
 
 
 def falta_cobertura(texto):
@@ -148,13 +161,27 @@ def avaliar(repos_da_conta, observado, recorte, declarado, excecoes):
                       "canonical %s responde %s, nao 200"
                       % (est.canonical, est.status_ar))
 
+        # "arquivo de workflow existe" nao e "CI rodou": a invariante pergunta a API
+        # do GitHub se ha execucao registrada, nunca o disco. Repo sem comando de
+        # build/teste nao entra em violacao muda - ou tem excecao com motivo escrito,
+        # ou aparece nomeado (typo em EXCECOES nao dispensa nada em silencio).
+        if not dec.tem_comando:
+            julga(nome, "ci", False,
+                  "sem comando de build/teste hoje - nada para o CI executar")
+        else:
+            julga(nome, "ci", est.ci_executado is True,
+                  "execucao do workflow nao observada (gh nao respondeu)"
+                  if est.ci_executado is None else
+                  "workflow tem arquivo mas nenhuma execucao registrada",
+                  observou=est.ci_executado is not None)
+
     linhas = []
     for nome in sorted(repos_da_conta):
         no_recorte = nome in recorte
         est = observado.get(nome, DESCONHECIDO)
         dec = declarado.get(nome)
         if not no_recorte:
-            linhas.append(Linha(nome, False, "nao observado", "-", "-", "-"))
+            linhas.append(Linha(nome, False, "nao observado", "-", "-", "-", "-"))
             continue
         alertas = {True: "alertas ON", False: "alertas OFF"}.get(est.alertas, "nao observado")
         if dec is None:
@@ -185,7 +212,15 @@ def avaliar(repos_da_conta, observado, recorte, declarado, excecoes):
         else:
             host = est.canonical.split("//")[-1].strip("/")
             canonical = "%s %s" % (est.status_ar or "sem resposta", host)
-        linhas.append(Linha(nome, True, alertas, branch, gitignore, canonical))
+        if dec is None:
+            ci = "?"
+        elif not dec.tem_comando:
+            ci = "n/a (sem comando)"
+        elif est.ci_executado is None:
+            ci = "nao observado"
+        else:
+            ci = "executou" if est.ci_executado else "nunca executou"
+        linhas.append(Linha(nome, True, alertas, branch, gitignore, canonical, ci))
 
     return Relatorio(violacoes=violacoes, dispensados=dispensados, linhas=linhas)
 
@@ -193,13 +228,13 @@ def avaliar(repos_da_conta, observado, recorte, declarado, excecoes):
 def render(rel):
     saida = ["repos da conta: %d | no recorte: %d\n"
              % (len(rel.linhas), sum(1 for l in rel.linhas if l.no_recorte)),
-             "%-18s %-24s %-14s %-30s %-22s %s"
+             "%-18s %-24s %-14s %-30s %-22s %-28s %s"
              % ("", "repo", "alertas", "branch (default/producao)", "gitignore",
-                "canonical (status/host)")]
+                "canonical (status/host)", "ci")]
     for l in rel.linhas:
         marca = "  [recorte]" if l.no_recorte else "  fora do recorte"
-        saida.append("%-18s %-24s %-14s %-30s %-22s %s"
-                     % (marca, l.repo, l.alertas, l.branch, l.gitignore, l.canonical))
+        saida.append("%-18s %-24s %-14s %-30s %-22s %-28s %s"
+                     % (marca, l.repo, l.alertas, l.branch, l.gitignore, l.canonical, l.ci))
 
     if rel.dispensados:
         saida.append("\nExcecoes declaradas (nao viram violacao, mas nao somem):")
@@ -323,6 +358,25 @@ def status_no_ar(url, timeout=15):
         return None
 
 
+def workflow_executou(repo, owner=OWNER):
+    """True se a Actions API registra pelo menos uma execucao do workflow do repo.
+
+    Pergunta a API, nao o disco: arquivo de workflow existente e commitado nao
+    prova nada por si so, so prova execucao a corrida que de fato aconteceu.
+    Qualquer erro de coleta (gh fora do ar, JSON inesperado) vira None - "nao
+    observado", nunca "nao executou" nem "executou".
+    """
+    # "-f" faz o `gh api` tentar POST por padrao; per_page vai na URL, nao em -f,
+    # pra manter o GET (o bug real: 404 de metodo errado virava "gh nao respondeu").
+    r = _gh(["api", "repos/%s/%s/actions/runs?per_page=1" % (owner, repo)])
+    if r.returncode != 0:
+        return None
+    try:
+        return json.loads(r.stdout).get("total_count", 0) > 0
+    except (ValueError, AttributeError):
+        return None
+
+
 def observar(recorte, conta, declarado=DECLARADO):
     obs = {}
     for nome in recorte:
@@ -334,7 +388,9 @@ def observar(recorte, conta, declarado=DECLARADO):
                               branch_default=conta[nome],
                               gitignore=gitignore(nome),
                               canonical=url,
-                              status_ar=status_no_ar(url) if url else None)
+                              status_ar=status_no_ar(url) if url else None,
+                              ci_executado=workflow_executou(nome)
+                                           if (dec and dec.tem_comando) else None)
     return obs
 
 
