@@ -54,6 +54,11 @@ DECLARADO = {
     "brum-fichas-app":       Declaracao("main",         serverless=True,  site=False),
     "chosenbynathalia-site": Declaracao("main",         serverless=False, site=True),
     "kurata-site":           Declaracao("main",         serverless=False, site=True),
+    # Frente open-source (nl-central #63-#67): ferramenta nossa extraida e genericizada,
+    # nasce PRIVADA e vira publica so com OK do Vitor. Nao e site e nao tem serverless;
+    # o que o auditor cobra aqui e alerta de dependencia e branch declarada.
+    "agent-verification-lessons": Declaracao("master",   serverless=False, site=False),
+    "claude-boot-budget":    Declaracao("main",         serverless=False, site=False),
 }
 
 RECORTE = list(DECLARADO)
