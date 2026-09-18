@@ -59,6 +59,7 @@ DECLARADO = {
     # o que o auditor cobra aqui e alerta de dependencia e branch declarada.
     "agent-verification-lessons": Declaracao("master",   serverless=False, site=False),
     "claude-boot-budget":    Declaracao("main",         serverless=False, site=False),
+    "claude-memory-lint":    Declaracao("main",         serverless=False, site=False),
 }
 
 RECORTE = list(DECLARADO)
